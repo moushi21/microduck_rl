@@ -8146,6 +8146,143 @@ def _vjump_anchor_gate(
     return gate
 
 
+def _vjump_resolve_site_ids(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    cache_attr: str,
+    site_names: tuple[str, ...],
+) -> list[int] | None:
+    """Lazily resolve and cache site indices on ``env`` (returns None if unavailable)."""
+    cached = getattr(env, cache_attr, None)
+    if cached is not None:
+        return cached
+    if not hasattr(asset.data, "site_quat_w"):
+        return None
+    if hasattr(asset, "find_sites"):
+        ids: list[int] = []
+        for sname in site_names:
+            found, _ = asset.find_sites(f"^{sname}$")
+            if not found:
+                return None
+            ids.append(int(found[0]))
+        setattr(env, cache_attr, ids)
+        return ids
+    # Lightweight CPU mock fallback: use explicit mock site map if present.
+    mock_map = getattr(asset, "site_name_to_id", None)
+    if isinstance(mock_map, dict) and all(s in mock_map for s in site_names):
+        ids = [int(mock_map[s]) for s in site_names]
+        setattr(env, cache_attr, ids)
+        return ids
+    return None
+
+
+def _vjump_head_errors(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    head_site_name: str = "head_imu",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute (head_tilt_err, head_back_tilt) from ``head_imu`` world quaternion.
+
+    Measured on Microduck walk/groundcontact MJCF at HOME:
+      - ``head_imu`` local X axis points world +Z (up) -> R[2,0] = 2*(x*z - w*y) ≈ +1.0.
+      - ``head_imu`` local -Z axis points world +X (beak forward) -> -R[2,2] ≈ 0.0;
+        tilting the head backward (nose/beak up) drives -R[2,2] > 0 (≈ +1 at 90°).
+    """
+    site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_head_site_ids", (head_site_name,))
+    if site_ids is None:
+        z = torch.zeros(env.num_envs, device=env.device)
+        return z, z
+    q = torch.nan_to_num(asset.data.site_quat_w[:, site_ids[0], :], nan=0.0)
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    # Local X axis world-Z component (up when level)
+    x_axis_z = 2.0 * (x * z - w * y)
+    # Local Z axis world-Z component (-Z is beak forward, so -z_axis_z > 0 = nose pitched up / back-tilted)
+    z_axis_z = 1.0 - 2.0 * (x * x + y * y)
+    head_tilt_err = torch.clamp(1.0 - x_axis_z, min=0.0, max=2.0)
+    head_back_tilt = torch.clamp(-z_axis_z - 0.10, min=0.0, max=1.0)
+    return head_tilt_err, head_back_tilt
+
+
+def _vjump_foot_tilt_err(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    foot_site_names: tuple[str, str] = ("left_foot", "right_foot"),
+) -> torch.Tensor:
+    """Compute summed sole tilt error (in [0, 4]) across left and right foot sites.
+
+    Measured on Microduck walk/groundcontact MJCF at HOME:
+      - Both ``left_foot`` and ``right_foot`` local Z axes point world +Z (up)
+        when soles are flat -> R[2,2] = 1 - 2*(x^2 + y^2) ≈ +1.0.
+      - Folding legs backward so soles face vertically rearward gives R[2,2] ≈ 0.0
+        (err ≈ 1.0 per foot, 2.0 total).
+    """
+    site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_foot_site_ids", foot_site_names)
+    if site_ids is None:
+        return torch.zeros(env.num_envs, device=env.device)
+    q = torch.nan_to_num(asset.data.site_quat_w[:, site_ids, :], nan=0.0)  # (N, 2, 4)
+    x, y = q[:, :, 1], q[:, :, 2]
+    z_axis_z = 1.0 - 2.0 * (x * x + y * y)  # (N, 2)
+    per_foot_err = torch.clamp(1.0 - z_axis_z, min=0.0, max=2.0)
+    return torch.sum(per_foot_err, dim=1)
+
+
+def _vjump_posture_gate(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    head_tilt_std: float = 0.15,
+    foot_tilt_std: float = 0.25,
+) -> torch.Tensor:
+    """Multiplicative posture gate preventing head back-arch and backward leg-folding hacks."""
+    gate = torch.ones(env.num_envs, device=env.device)
+    if head_tilt_std > 0.0:
+        head_tilt_err, head_back_tilt = _vjump_head_errors(env, asset)
+        gate = gate * torch.exp(
+            -(head_tilt_err + 2.0 * torch.square(head_back_tilt)) / head_tilt_std
+        )
+    if foot_tilt_std > 0.0:
+        foot_err = _vjump_foot_tilt_err(env, asset)
+        gate = gate * torch.exp(-foot_err / foot_tilt_std)
+    return gate
+
+
+def vertical_jump_head_backtilt_cost(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0; pair with negative weight) penalizing head tilt and especially backward arching."""
+    asset: Entity = env.scene[asset_cfg.name]
+    head_tilt_err, head_back_tilt = _vjump_head_errors(env, asset)
+    cost = head_tilt_err + 3.0 * torch.square(head_back_tilt)
+    env.extras["log"]["Metrics/vjump_head_backtilt"] = torch.mean(head_back_tilt)
+    return cost
+
+
+def vertical_jump_foot_tilt_cost(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0; pair with negative weight) keeping both soles roughly parallel to the ground."""
+    asset: Entity = env.scene[asset_cfg.name]
+    foot_err = _vjump_foot_tilt_err(env, asset)
+    env.extras["log"]["Metrics/vjump_foot_tilt"] = torch.mean(foot_err)
+    return foot_err
+
+
+def vertical_jump_body_ground_touch(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "body_ground_contact",
+) -> torch.Tensor:
+    """Terminate if any non-foot body (trunk, hips, shins, head) touches the ground."""
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    found = sensor.data.found
+    assert found is not None
+    touched = torch.any(found > 0, dim=1)
+    settle_ok = env.episode_length_buf > 10
+    return touched & settle_ok
+
+
 def vertical_jump_xy_pos_drift_cost(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -8218,6 +8355,7 @@ def vertical_jump_bounce_target(
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    posture_gate = _vjump_posture_gate(env, asset)
 
     step_dt = float(getattr(env, "step_dt", 0.02))
     t = torch.clamp(env.episode_length_buf.float() - 10.0, min=0.0) * step_dt
@@ -8225,7 +8363,7 @@ def vertical_jump_bounce_target(
     z_score = torch.exp(-torch.square((com_z - z_target) / z_std))
     settle_gate = (env.episode_length_buf > 10).float()
 
-    return z_score * upright_gate * anchor_gate * settle_gate
+    return z_score * upright_gate * anchor_gate * posture_gate * settle_gate
 
 
 def vertical_jump_anchored_air_time(
@@ -8256,6 +8394,7 @@ def vertical_jump_anchored_air_time(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    posture_gate = _vjump_posture_gate(env, asset)
 
     clamped_air = torch.clamp(min_air_time, min=0.0, max=threshold_max)
     air_score = both_in_air * (0.5 + clamped_air / 0.10)
@@ -8263,7 +8402,9 @@ def vertical_jump_anchored_air_time(
         air_score = air_score + (min_air_time >= threshold_min).float() * 0.5
 
     settle_gate = (env.episode_length_buf > 10).float()
-    air_reward = air_score * upright_gate * above_crouch_gate * anchor_gate * settle_gate
+    air_reward = (
+        air_score * upright_gate * above_crouch_gate * anchor_gate * posture_gate * settle_gate
+    )
 
     in_air = min_air_time > 0
     num_in_air = torch.sum(in_air.float())
@@ -8301,13 +8442,14 @@ def vertical_jump_anchored_height(
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    posture_gate = _vjump_posture_gate(env, asset)
 
     lift_m = torch.clamp(com_z - stand_height, min=0.0, max=max_lift)
     settle_gate = (env.episode_length_buf > 10).float()
     env.extras["log"]["Metrics/jump_lift_mean"] = torch.mean(lift_m * both_in_air * settle_gate)
     env.extras["log"]["Metrics/jump_lift_max"] = torch.max(lift_m * both_in_air * settle_gate)
 
-    return both_in_air * (lift_m / ref_lift) * upright_gate * anchor_gate * settle_gate
+    return both_in_air * (lift_m / ref_lift) * upright_gate * anchor_gate * posture_gate * settle_gate
 
 
 def vertical_jump_feet_clearance(
@@ -8346,6 +8488,7 @@ def vertical_jump_feet_clearance(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    posture_gate = _vjump_posture_gate(env, asset)
     settle_gate = (env.episode_length_buf > 10).float()
 
     gated_clearance = min_foot_z * both_in_air * above_crouch_gate * settle_gate
@@ -8358,6 +8501,7 @@ def vertical_jump_feet_clearance(
         * upright_gate
         * above_crouch_gate
         * anchor_gate
+        * posture_gate
         * settle_gate
     )
 
@@ -8380,10 +8524,18 @@ def vertical_jump_takeoff_velocity(
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    posture_gate = _vjump_posture_gate(env, asset)
 
     in_band = ((com_z > min_height) & (com_z < max_height)).float()
     settle_gate = (env.episode_length_buf > 10).float()
-    return torch.clamp(vz, min=0.0, max=max_vz) * in_band * upright_gate * anchor_gate * settle_gate
+    return (
+        torch.clamp(vz, min=0.0, max=max_vz)
+        * in_band
+        * upright_gate
+        * anchor_gate
+        * posture_gate
+        * settle_gate
+    )
 
 
 def vertical_jump_landing_impact_cost(
