@@ -8054,3 +8054,379 @@ def single_foot_air_cost(
     one_foot_only = in_air.any(dim=1) & (~in_air.all(dim=1))
     settle_gate = (env.episode_length_buf > 10).float()
     return one_foot_only.float() * settle_gate
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# VerticalJump (Virtual Jump-Rope) task MDP functions
+#
+# Five-stage curriculum for continuous in-place vertical jumping (virtual jump
+# rope without arms) pushing toward Microduck's maximum jump height & foot
+# clearance while landing strictly on the spawn spot:
+#   Stage 1: Upright stationary stance + XY/yaw anchor lock
+#   Stage 2: In-place shallow ankle+knee bounce (CoM vertical control without XY drift)
+#   Stage 3: Deep countermovement extension (ankle+knee+hip+soft-neck) -> first liftoff
+#   Stage 4: Low continuous two-foot jumping strictly on the spawn spot
+#   Stage 5: Maximum height & foot clearance pursuit under tight XY/yaw gating + DR
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _vjump_quat_to_yaw(quat_wxyz: torch.Tensor) -> torch.Tensor:
+    """Extract world yaw (rad) from [w, x, y, z] quaternion tensor (N, 4)."""
+    q = torch.nan_to_num(quat_wxyz, nan=0.0)
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    return torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def record_vertical_jump_anchor(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor | None,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> None:
+    """Record each episode's spawn XY position and initial yaw right after ``reset_base``.
+
+    Reads directly from ``qpos`` (NOT ``root_link_pos_w``/``root_link_quat_w``)
+    because ``reset_base`` updates ``qpos`` before ``sim.forward()`` refreshes
+    ``xpos``/``xquat``. Falls back to ``root_link_*`` in lightweight CPU mocks.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    if len(env_ids) == 0:
+        return
+
+    if not hasattr(env, "_vjump_anchor_xy") or env._vjump_anchor_xy.shape[0] != env.num_envs:
+        env._vjump_anchor_xy = env.scene.terrain.env_origins[:, :2].clone().to(env.device)
+        env._vjump_anchor_yaw = torch.zeros(env.num_envs, device=env.device)
+
+    data_obj = asset.data
+    if hasattr(data_obj, "indexing") and hasattr(data_obj, "data") and hasattr(data_obj.data, "qpos"):
+        adr = data_obj.indexing.free_joint_q_adr
+        qpos_slice = data_obj.data.qpos[env_ids]
+        xy = qpos_slice[:, adr[0:2]]
+        quat = qpos_slice[:, adr[3:7]]
+    else:
+        xy = data_obj.root_link_pos_w[env_ids, :2]
+        quat = data_obj.root_link_quat_w[env_ids]
+
+    env._vjump_anchor_xy[env_ids] = torch.nan_to_num(xy, nan=0.0)
+    env._vjump_anchor_yaw[env_ids] = _vjump_quat_to_yaw(quat)
+
+
+def _get_vjump_anchor(
+    env: ManagerBasedRlEnv, asset: Entity
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (anchor_xy (N,2), anchor_yaw (N,)), falling back to env_origins/0."""
+    if not hasattr(env, "_vjump_anchor_xy") or env._vjump_anchor_xy.shape[0] != env.num_envs:
+        anchor_xy = env.scene.terrain.env_origins[:, :2].to(env.device)
+        anchor_yaw = torch.zeros(env.num_envs, device=env.device)
+        return anchor_xy, anchor_yaw
+    return env._vjump_anchor_xy, env._vjump_anchor_yaw
+
+
+def _vjump_anchor_gate(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    xy_std: float | None = 0.06,
+    yaw_std: float | None = 0.35,
+) -> torch.Tensor:
+    """Multiplicative Gaussian gate in (0, 1] rewarding strictly in-place jumps."""
+    anchor_xy, anchor_yaw = _get_vjump_anchor(env, asset)
+    gate = torch.ones(env.num_envs, device=env.device)
+
+    if xy_std is not None and xy_std > 0.0:
+        pos_xy = torch.nan_to_num(asset.data.root_link_pos_w[:, :2], nan=0.0)
+        d_xy_sq = torch.sum(torch.square(pos_xy - anchor_xy), dim=1)
+        gate = gate * torch.exp(-d_xy_sq / (xy_std * xy_std))
+
+    if yaw_std is not None and yaw_std > 0.0:
+        yaw = _vjump_quat_to_yaw(asset.data.root_link_quat_w)
+        d_yaw = torch.atan2(torch.sin(yaw - anchor_yaw), torch.cos(yaw - anchor_yaw))
+        gate = gate * torch.exp(-torch.square(d_yaw) / (yaw_std * yaw_std))
+
+    return gate
+
+
+def vertical_jump_xy_pos_drift_cost(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0; pair with negative weight) for drifting away from spawn XY anchor.
+
+    Combines L1 (keeps gradient alive at cm-scale errors) and L2 (heavily penalizes
+    multi-centimeter wandering) with clamping to keep values bounded.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    anchor_xy, _ = _get_vjump_anchor(env, asset)
+    pos_xy = torch.nan_to_num(asset.data.root_link_pos_w[:, :2], nan=0.0)
+    d_xy = torch.clamp(torch.norm(pos_xy - anchor_xy, dim=1), max=0.5)
+    env.extras["log"]["Metrics/vjump_xy_drift_m"] = torch.mean(d_xy)
+    return d_xy + 10.0 * torch.square(d_xy)
+
+
+def vertical_jump_yaw_drift_cost(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0; pair with negative weight) for yawing away from initial spawn heading."""
+    asset: Entity = env.scene[asset_cfg.name]
+    _, anchor_yaw = _get_vjump_anchor(env, asset)
+    yaw = _vjump_quat_to_yaw(asset.data.root_link_quat_w)
+    d_yaw = torch.atan2(torch.sin(yaw - anchor_yaw), torch.cos(yaw - anchor_yaw))
+    env.extras["log"]["Metrics/vjump_yaw_drift_deg"] = torch.mean(torch.abs(d_yaw)) * (
+        180.0 / math.pi
+    )
+    return torch.square(d_yaw)
+
+
+def vertical_jump_out_of_bounds(
+    env: ManagerBasedRlEnv,
+    max_xy_drift: float = 0.15,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Terminate if the robot drifts further than ``max_xy_drift`` (m) from its spawn XY."""
+    asset: Entity = env.scene[asset_cfg.name]
+    anchor_xy, _ = _get_vjump_anchor(env, asset)
+    pos_xy = torch.nan_to_num(asset.data.root_link_pos_w[:, :2], nan=0.0)
+    d_xy = torch.norm(pos_xy - anchor_xy, dim=1)
+    settle_ok = env.episode_length_buf > 10
+    return (d_xy > max_xy_drift) & settle_ok
+
+
+def vertical_jump_bounce_target(
+    env: ManagerBasedRlEnv,
+    stand_height: float = 0.115,
+    amplitude: float = 0.0,
+    freq_hz: float = 1.8,
+    z_std: float = 0.015,
+    xy_std: float = 0.08,
+    yaw_std: float = 0.40,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Curriculum guide for Stages 1-3: upright stance -> shallow bounce -> deep countermovement.
+
+    Tracks a smooth cosine crouch-and-extend height trajectory:
+        z_target(t) = stand_height - amplitude * 0.5 * (1 - cos(2*pi*f*t))
+      - Stage 1 (amplitude = 0.000): stationary upright hold at ``stand_height`` on anchor
+      - Stage 2 (amplitude = 0.018): shallow ankle+knee vertical bounce without XY drift
+      - Stage 3 (amplitude = 0.032): deep countermovement crouch & rebound into liftoff
+      - Stages 4-5: weight annealed to 0.0 so RL discovers its own optimal jump cadence.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    com_z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
+    )
+    g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+
+    step_dt = float(getattr(env, "step_dt", 0.02))
+    t = torch.clamp(env.episode_length_buf.float() - 10.0, min=0.0) * step_dt
+    z_target = stand_height - amplitude * 0.5 * (1.0 - torch.cos(2.0 * math.pi * freq_hz * t))
+    z_score = torch.exp(-torch.square((com_z - z_target) / z_std))
+    settle_gate = (env.episode_length_buf > 10).float()
+
+    return z_score * upright_gate * anchor_gate * settle_gate
+
+
+def vertical_jump_anchored_air_time(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    threshold_min: float = 0.0,
+    threshold_max: float = 0.50,
+    min_com_z: float = 0.100,
+    xy_std: float = 0.08,
+    yaw_std: float = 0.40,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Simultaneous two-foot flight duration reward multiplied by upright + XY/yaw anchor gates."""
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    current_air_time = sensor.data.current_air_time
+    assert current_air_time is not None
+
+    min_air_time = torch.min(current_air_time, dim=1).values
+    both_in_air = (min_air_time > 0.0).float()
+
+    asset: Entity = env.scene[asset_cfg.name]
+    com_z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
+    )
+    g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    above_crouch_gate = (com_z > min_com_z).float()
+    anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+
+    clamped_air = torch.clamp(min_air_time, min=0.0, max=threshold_max)
+    air_score = both_in_air * (0.5 + clamped_air / 0.10)
+    if threshold_min > 0.0:
+        air_score = air_score + (min_air_time >= threshold_min).float() * 0.5
+
+    settle_gate = (env.episode_length_buf > 10).float()
+    air_reward = air_score * upright_gate * above_crouch_gate * anchor_gate * settle_gate
+
+    in_air = min_air_time > 0
+    num_in_air = torch.sum(in_air.float())
+    mean_air_time = torch.sum(min_air_time * in_air.float()) / torch.clamp(num_in_air, min=1)
+    env.extras["log"]["Metrics/air_time_mean"] = mean_air_time
+    env.extras["log"]["Metrics/both_feet_in_air"] = torch.mean(in_air.float())
+    env.extras["log"]["Metrics/vjump_air_time_max"] = torch.max(min_air_time * settle_gate)
+
+    return air_reward
+
+
+def vertical_jump_anchored_height(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    stand_height: float = 0.115,
+    ref_lift: float = 0.03,
+    max_lift: float = 0.12,
+    xy_std: float = 0.08,
+    yaw_std: float = 0.40,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Airborne trunk height lift above ``stand_height`` gated by both-feet-air + upright + anchor."""
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    current_air_time = sensor.data.current_air_time
+    assert current_air_time is not None
+    min_air_time = torch.min(current_air_time, dim=1).values
+    both_in_air = (min_air_time > 0.0).float()
+
+    asset: Entity = env.scene[asset_cfg.name]
+    com_z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
+    )
+    g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+
+    lift_m = torch.clamp(com_z - stand_height, min=0.0, max=max_lift)
+    settle_gate = (env.episode_length_buf > 10).float()
+    env.extras["log"]["Metrics/jump_lift_mean"] = torch.mean(lift_m * both_in_air * settle_gate)
+    env.extras["log"]["Metrics/jump_lift_max"] = torch.max(lift_m * both_in_air * settle_gate)
+
+    return both_in_air * (lift_m / ref_lift) * upright_gate * anchor_gate * settle_gate
+
+
+def vertical_jump_feet_clearance(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    min_com_z: float = 0.105,
+    ref_clearance: float = 0.04,
+    max_clearance: float = 0.15,
+    xy_std: float = 0.08,
+    yaw_std: float = 0.40,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Virtual jump-rope clearance: minimum ground clearance across BOTH foot sites while airborne.
+
+    Measures ``min(z_left_foot, z_right_foot) - terrain_z`` strictly when BOTH feet are
+    airborne AND the trunk stays above ``min_com_z`` (preventing floor-level knee-tuck hacks),
+    multiplied by upright and XY/yaw anchor gates. Encourages genuine takeoff + mid-air tuck.
+    """
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    current_air_time = sensor.data.current_air_time
+    assert current_air_time is not None
+    min_air_time = torch.min(current_air_time, dim=1).values
+    both_in_air = (min_air_time > 0.0).float()
+
+    asset: Entity = env.scene[asset_cfg.name]
+    origin_z = env.scene.terrain.env_origins[:, 2]
+    com_z = torch.nan_to_num(asset.data.root_link_pos_w[:, 2] - origin_z, nan=0.0)
+    foot_z = torch.nan_to_num(
+        asset.data.site_pos_w[:, asset_cfg.site_ids, 2] - origin_z.unsqueeze(1), nan=0.0
+    )
+    min_foot_z = torch.clamp(torch.min(foot_z, dim=1).values, min=0.0, max=max_clearance)
+
+    g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    above_crouch_gate = (com_z > min_com_z).float()
+    anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    settle_gate = (env.episode_length_buf > 10).float()
+
+    gated_clearance = min_foot_z * both_in_air * above_crouch_gate * settle_gate
+    env.extras["log"]["Metrics/vjump_foot_clearance_mean"] = torch.mean(gated_clearance)
+    env.extras["log"]["Metrics/vjump_foot_clearance_max"] = torch.max(gated_clearance)
+
+    return (
+        both_in_air
+        * (min_foot_z / ref_clearance)
+        * upright_gate
+        * above_crouch_gate
+        * anchor_gate
+        * settle_gate
+    )
+
+
+def vertical_jump_takeoff_velocity(
+    env: ManagerBasedRlEnv,
+    min_height: float = 0.105,
+    max_height: float = 0.22,
+    max_vz: float = 1.5,
+    xy_std: float = 0.08,
+    yaw_std: float = 0.40,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Anchored upward velocity bootstrap strictly above ``min_height``."""
+    asset: Entity = env.scene[asset_cfg.name]
+    com_z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
+    )
+    vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+    g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+
+    in_band = ((com_z > min_height) & (com_z < max_height)).float()
+    settle_gate = (env.episode_length_buf > 10).float()
+    return torch.clamp(vz, min=0.0, max=max_vz) * in_band * upright_gate * anchor_gate * settle_gate
+
+
+def vertical_jump_landing_impact_cost(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    force_threshold: float = 22.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0; pair with negative weight) for harsh downward landing spikes only.
+
+    Active strictly while the trunk is descending (``vz < 0``) so explosive upward
+    push-off forces are never taxed. Encourages compliant ankle/knee/neck-pitch
+    shock absorption on landing (crucial for real XL330 gears and backlash play).
+    """
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    forces = torch.nan_to_num(sensor.data.force, nan=0.0)  # (N, 2, 3)
+    total_force_mag = torch.norm(forces.sum(dim=1), dim=1)
+
+    asset: Entity = env.scene[asset_cfg.name]
+    vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+    descending = (vz < 0.0).float()
+    settle_gate = (env.episode_length_buf > 10).float()
+
+    excess = torch.clamp(total_force_mag - force_threshold, min=0.0, max=80.0)
+    return torch.square(excess / 10.0) * descending * settle_gate
+
+
+def vertical_jump_multi_param_curriculum(
+    env: ManagerBasedRlEnv,
+    env_ids: torch.Tensor,
+    reward_names: tuple[str, ...] | list[str],
+    param_name: str,
+    stages: list[dict],
+) -> torch.Tensor:
+    """Step-function curriculum updating a shared param across multiple reward terms in lockstep."""
+    del env_ids
+    val = stages[0]["value"]
+    for stage in stages:
+        if env.common_step_counter >= stage["step"]:
+            val = stage["value"]
+    for name in reward_names:
+        term_cfg = env.reward_manager.get_term_cfg(name)
+        term_cfg.params[param_name] = val
+    return torch.tensor([float(val)], device=env.device)

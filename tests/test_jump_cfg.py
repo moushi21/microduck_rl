@@ -138,7 +138,7 @@ def test_jump_flat_and_backlash_tasks_are_registered():
     from mjlab_microduck.tasks import _BACKLASH_TASKS
 
     tasks = list_tasks()
-    jump_tasks = [t for t in tasks if "Jump" in t]
+    jump_tasks = [t for t in tasks if t.startswith("Mjlab-Jump-")]
     assert sorted(jump_tasks) == [
         "Mjlab-Jump-Flat-Backlash-MicroDuck",
         "Mjlab-Jump-Flat-MicroDuck",

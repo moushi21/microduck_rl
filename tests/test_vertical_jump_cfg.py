@@ -1,0 +1,523 @@
+"""Configuration and MDP unit tests for Mjlab-VerticalJump-Flat-MicroDuck and its Backlash twin."""
+
+import math
+import re
+from types import SimpleNamespace
+
+import mujoco
+import pytest
+import torch
+
+from mjlab_microduck.robot.microduck_constants import (
+    BACKLASH_HOME_FRAME,
+    MICRODUCK_WALK_BACKLASH_ROBOT_CFG,
+    get_walk_backlash_spec,
+    get_walk_spec,
+)
+from mjlab_microduck.tasks import mdp as microduck_mdp
+from mjlab_microduck.tasks.backlash import make_backlash_variant
+from mjlab_microduck.tasks.microduck_velocity_env_cfg import (
+    make_microduck_velocity_env_cfg,
+)
+from mjlab_microduck.tasks.microduck_vertical_jump_env_cfg import (
+    ALLOW_SOFT_NECK_PITCH,
+    HEAD_BODY_NAMES,
+    HEAD_POSE_STD,
+    MAX_XY_DRIFT_M,
+    NUM_STEPS_PER_ENV,
+    STAGE_2_ITER,
+    STAGE_3_ITER,
+    STAGE_4_ITER,
+    STAGE_5A_ITER,
+    STAGE_5B_ITER,
+    STAND_Z,
+    MicroduckVerticalJumpRlCfg,
+    make_microduck_vertical_jump_env_cfg,
+)
+
+
+def test_vertical_jump_obs_parity_with_velocity():
+    """61D actor and 76D critic obs term order must match velocity env for ONNX hot-swap."""
+    vj = make_microduck_vertical_jump_env_cfg()
+    vel = make_microduck_velocity_env_cfg()
+    for grp in ("actor", "critic"):
+        assert list(vj.observations[grp].terms.keys()) == list(
+            vel.observations[grp].terms.keys()
+        ), f"Observation layout mismatch in group {grp}"
+
+
+def test_vertical_jump_upstream_push_robot_is_removed():
+    cfg = make_microduck_vertical_jump_env_cfg()
+    assert "push_robot" not in cfg.events
+    play_cfg = make_microduck_vertical_jump_env_cfg(play=True)
+    assert "push_robot" not in play_cfg.events
+
+
+def test_vertical_jump_bam_nan_guards_and_anchor_event_order():
+    """Standalone env must wire BAM expansion, critic _safe guards, nan_state,
+    and record_vertical_jump_anchor strictly AFTER reset_base."""
+    cfg = make_microduck_vertical_jump_env_cfg()
+    assert "expand_bam_friction_fields" in cfg.events
+    event_keys = list(cfg.events.keys())
+    assert "reset_base" in event_keys
+    assert "record_vertical_jump_anchor" in event_keys
+    assert event_keys.index("record_vertical_jump_anchor") > event_keys.index(
+        "reset_base"
+    )
+    for name in ("foot_contact_forces", "foot_height", "foot_air_time"):
+        assert cfg.observations["critic"].terms[name].func.__name__.endswith("_safe"), (
+            f"critic/{name} is missing its NaN guard"
+        )
+    assert cfg.terminations["nan_state"].params.get("sensor_names") == (
+        "feet_ground_contact",
+    )
+    assert cfg.terminations["out_of_jump_bounds"].func is (
+        microduck_mdp.vertical_jump_out_of_bounds
+    )
+    assert cfg.terminations["out_of_jump_bounds"].params["max_xy_drift"] == MAX_XY_DRIFT_M
+
+
+def test_vertical_jump_reward_signs_and_soft_neck_config():
+    """Positive task rewards >= 0; every cost term <= 0; soft neck pitch allows sagittal compliance."""
+    cfg = make_microduck_vertical_jump_env_cfg()
+    r = cfg.rewards
+    assert STAND_Z == 0.115
+    assert ALLOW_SOFT_NECK_PITCH is True
+    # Soft neck_pitch & head_pitch vs tight head_yaw & head_roll
+    assert HEAD_POSE_STD[0] > HEAD_POSE_STD[2]
+    assert HEAD_POSE_STD[1] > HEAD_POSE_STD[3]
+    assert r["head_pose_tracking"].params["std"] == HEAD_POSE_STD
+    assert r["head_lateral_vel"].func is microduck_mdp.head_lateral_vel_l2
+    assert r["head_lateral_vel"].weight < 0.0
+
+    assert r["bounce_target"].func is microduck_mdp.vertical_jump_bounce_target
+    assert r["air_time"].func is microduck_mdp.vertical_jump_anchored_air_time
+    assert r["jump_height"].func is microduck_mdp.vertical_jump_anchored_height
+    assert r["feet_clearance"].func is microduck_mdp.vertical_jump_feet_clearance
+    assert r["base_lin_vel_z"].func is microduck_mdp.vertical_jump_takeoff_velocity
+    assert r["xy_pos_drift"].func is microduck_mdp.vertical_jump_xy_pos_drift_cost
+    assert r["yaw_drift"].func is microduck_mdp.vertical_jump_yaw_drift_cost
+    assert r["landing_impact"].func is microduck_mdp.vertical_jump_landing_impact_cost
+
+    for pos_name in (
+        "bounce_target",
+        "air_time",
+        "base_lin_vel_z",
+        "upright",
+        "pose",
+        "head_pose_tracking",
+    ):
+        assert r[pos_name].weight > 0.0, pos_name
+    for staged_pos_name in ("jump_height", "feet_clearance"):
+        assert r[staged_pos_name].weight == 0.0, staged_pos_name
+
+    for cost_name in (
+        "single_foot_air",
+        "xy_pos_drift",
+        "yaw_drift",
+        "base_xy_vel_penalty",
+        "head_lateral_vel",
+        "termination_penalty",
+        "action_rate_l2",
+        "body_ang_vel",
+        "angular_momentum",
+        "foot_slip",
+        "self_collisions",
+        "dof_pos_limits",
+    ):
+        assert r[cost_name].weight < 0.0, cost_name
+    assert r["landing_impact"].weight == 0.0
+    assert r["foot_slip"].params["command_threshold"] < 0.0
+
+
+def test_vertical_jump_five_stage_curriculum_alignment():
+    """Curriculum stage-0 values match initial reward configs and progress cleanly across Stages 1-5."""
+    cfg = make_microduck_vertical_jump_env_cfg()
+    c = cfg.curriculum
+    r = cfg.rewards
+
+    assert 0 < STAGE_2_ITER < STAGE_3_ITER < STAGE_4_ITER < STAGE_5A_ITER < STAGE_5B_ITER
+
+    # Bounce amplitude: 0 (Stage 1) -> 18mm (Stage 2) -> 32mm (Stage 3), annealed to w=0 at Stage 4
+    amp_stages = c["bounce_amplitude"].params["stages"]
+    assert amp_stages[0] == {"step": 0, "value": 0.0}
+    assert amp_stages[1]["step"] == STAGE_2_ITER * NUM_STEPS_PER_ENV
+    assert amp_stages[2]["step"] == STAGE_3_ITER * NUM_STEPS_PER_ENV
+    assert amp_stages[0]["value"] < amp_stages[1]["value"] < amp_stages[2]["value"]
+
+    bw_stages = c["bounce_weight"].params["weight_stages"]
+    assert bw_stages[0]["weight"] == r["bounce_target"].weight
+    assert bw_stages[-1] == {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "weight": 0.0}
+
+    # Height & clearance ramp in Stages 3-5
+    jh_stages = c["jump_height_weight"].params["weight_stages"]
+    assert jh_stages[0]["weight"] == r["jump_height"].weight == 0.0
+    assert jh_stages[-1]["weight"] > jh_stages[1]["weight"] > 0.0
+
+    fc_stages = c["feet_clearance_weight"].params["weight_stages"]
+    assert fc_stages[0]["weight"] == r["feet_clearance"].weight == 0.0
+    assert fc_stages[-1]["weight"] > fc_stages[1]["weight"] > 0.0
+
+    # Anchor gates tighten monotonically down to 3 cm / 0.18 rad
+    xy_stages = c["anchor_xy_std"].params["stages"]
+    assert xy_stages[0]["value"] == 0.080
+    assert xy_stages[-1]["value"] == 0.030
+    assert xy_stages[0]["value"] > xy_stages[1]["value"] > xy_stages[2]["value"]
+
+    # Additive XY/yaw drift and action_rate/landing_impact stay <= 0 throughout
+    for cur_name, rew_name in (
+        ("xy_pos_drift_weight", "xy_pos_drift"),
+        ("yaw_drift_weight", "yaw_drift"),
+        ("landing_impact_weight", "landing_impact"),
+        ("action_rate_weight", "action_rate_l2"),
+    ):
+        ws = c[cur_name].params["weight_stages"]
+        assert ws[0]["weight"] == r[rew_name].weight
+        assert all(s["weight"] <= 0.0 for s in ws), cur_name
+        assert ws[-1]["weight"] < ws[0]["weight"], cur_name
+
+    # Play mode evaluates directly at Stage 5 final targets and spawns cleanly at origin
+    play_cfg = make_microduck_vertical_jump_env_cfg(play=True)
+    assert play_cfg.rewards["bounce_target"].weight == 0.0
+    assert play_cfg.rewards["jump_height"].weight == jh_stages[-1]["weight"]
+    assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
+    assert play_cfg.rewards["air_time"].params["xy_std"] == 0.030
+    assert play_cfg.events["reset_base"].params["pose_range"]["x"] == (0.0, 0.0)
+    assert play_cfg.events["reset_base"].params["pose_range"]["y"] == (0.0, 0.0)
+    assert play_cfg.events["reset_base"].params["pose_range"]["yaw"] == (0.0, 0.0)
+
+
+def test_vertical_jump_rl_cfg_and_task_registration():
+    from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg
+    from mjlab_microduck.tasks import _BACKLASH_TASKS
+
+    assert MicroduckVerticalJumpRlCfg.experiment_name == "vertical_jump"
+    assert MicroduckVerticalJumpRlCfg.run_name == "vertical_jump"
+    assert MicroduckVerticalJumpRlCfg.algorithm.symmetry_cfg is not None
+
+    tasks = list_tasks()
+    vj_tasks = [t for t in tasks if t.startswith("Mjlab-VerticalJump-")]
+    assert sorted(vj_tasks) == [
+        "Mjlab-VerticalJump-Flat-Backlash-MicroDuck",
+        "Mjlab-VerticalJump-Flat-MicroDuck",
+    ]
+
+    rows = [r for r in _BACKLASH_TASKS if r[0].startswith("Mjlab-VerticalJump-")]
+    assert len(rows) == 1
+    task_id, make_fn, kw, rl_cfg, robot_cfg = rows[0]
+    assert task_id == "Mjlab-VerticalJump-Flat-Backlash-MicroDuck"
+    assert make_fn is make_microduck_vertical_jump_env_cfg
+    assert kw == {}
+    assert rl_cfg is MicroduckVerticalJumpRlCfg
+    assert robot_cfg is MICRODUCK_WALK_BACKLASH_ROBOT_CFG
+
+    for play in (False, True):
+        reg_bl = load_env_cfg("Mjlab-VerticalJump-Flat-Backlash-MicroDuck", play=play)
+        assert reg_bl.scene.entities["robot"].spec_fn is get_walk_backlash_spec
+    assert (
+        load_rl_cfg("Mjlab-VerticalJump-Flat-Backlash-MicroDuck").experiment_name
+        == "vertical_jump"
+    )
+
+
+def test_vertical_jump_backlash_variant_preserves_invariants():
+    base_cfg = make_microduck_vertical_jump_env_cfg()
+    bl_cfg = make_backlash_variant(
+        make_microduck_vertical_jump_env_cfg(), MICRODUCK_WALK_BACKLASH_ROBOT_CFG
+    )
+    vel_cfg = make_microduck_velocity_env_cfg()
+
+    assert bl_cfg.scene.entities["robot"] is MICRODUCK_WALK_BACKLASH_ROBOT_CFG
+    assert bl_cfg.scene.entities["robot"].init_state is BACKLASH_HOME_FRAME
+
+    for grp in ("actor", "critic"):
+        assert list(bl_cfg.observations[grp].terms.keys()) == list(
+            vel_cfg.observations[grp].terms.keys()
+        )
+        assert bl_cfg.observations[grp].terms["joint_pos"].func is (
+            microduck_mdp.joint_pos_rel_backlash
+        )
+        assert bl_cfg.observations[grp].terms["joint_vel"].func is (
+            microduck_mdp.joint_vel_rel_backlash
+        )
+
+    assert bl_cfg.observations["actor"].terms["joint_pos"].params["biased"] is True
+    assert bl_cfg.observations["critic"].terms["joint_pos"].params["biased"] is False
+    assert bl_cfg.rewards["dof_pos_limits"].params["asset_cfg"].joint_names == (
+        r"^(?!passive_).*",
+    )
+    assert all(
+        "_backlash" in p
+        for p in bl_cfg.rewards["pose"].params["asset_cfg"].joint_names
+    )
+    assert base_cfg.rewards["pose"].params["asset_cfg"].joint_names != (
+        bl_cfg.rewards["pose"].params["asset_cfg"].joint_names
+    )
+
+
+@pytest.mark.parametrize("spec_fn", [get_walk_spec, get_walk_backlash_spec])
+def test_vertical_jump_selectors_resolve_on_walk_and_backlash_mjcf(spec_fn):
+    model = spec_fn().compile()
+    is_backlash = spec_fn is get_walk_backlash_spec
+
+    articulated = [
+        mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
+        for j in range(model.njnt)
+        if model.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE
+    ]
+    servos = [n for n in articulated if re.match(r"^(?!passive_).*", n)]
+    assert len(servos) == 14
+
+    backlash_joints = [
+        n for n in articulated if n.startswith("passive_") and n.endswith("_backlash")
+    ]
+    assert len(backlash_joints) == (14 if is_backlash else 0)
+
+    bl_cfg = make_backlash_variant(
+        make_microduck_vertical_jump_env_cfg(), MICRODUCK_WALK_BACKLASH_ROBOT_CFG
+    )
+    pose_pats = [
+        re.compile(p) for p in bl_cfg.rewards["pose"].params["asset_cfg"].joint_names
+    ]
+    pose_matched = [n for n in articulated if any(p.match(n) for p in pose_pats)]
+    assert len(pose_matched) == 10
+    assert all(not n.startswith("passive_") for n in pose_matched)
+
+    geom_names = {
+        mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) for g in range(model.ngeom)
+    }
+    assert {"left_foot_collision", "right_foot_collision"} <= geom_names
+
+    site_names = {
+        mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_SITE, s) for s in range(model.nsite)
+    }
+    assert {"left_foot", "right_foot", "imu"} <= site_names
+
+    body_names = [
+        mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, b) for b in range(model.nbody)
+    ]
+    assert "trunk_base" in body_names
+    for pat in HEAD_BODY_NAMES:
+        rx = re.compile(f"^{pat}$")
+        assert any(b and rx.match(b) for b in body_names), f"Unmatched head body: {pat}"
+
+
+# ── Minimal CPU mock env for VerticalJump MDP unit tests ─────────────────────
+
+
+def _yaw_to_quat_wxyz(yaw_rad: float) -> list[float]:
+    return [math.cos(yaw_rad * 0.5), 0.0, 0.0, math.sin(yaw_rad * 0.5)]
+
+
+def _make_mock_vjump_env(
+    air_times: list[tuple[float, float]],
+    com_xyz: list[tuple[float, float, float]],
+    yaws: list[float] | None = None,
+    vz: list[float] | None = None,
+    foot_z: list[tuple[float, float]] | None = None,
+    foot_forces_z: list[tuple[float, float]] | None = None,
+    ep_step: int = 25,
+):
+    n = len(air_times)
+    yaws = yaws or [0.0] * n
+    vz = vz or [0.0] * n
+    foot_z = foot_z or [(0.0, 0.0)] * n
+    foot_forces_z = foot_forces_z or [(3.6, 3.6)] * n
+
+    pos_w = torch.tensor(com_xyz, dtype=torch.float32)
+    quat_w = torch.tensor([_yaw_to_quat_wxyz(y) for y in yaws], dtype=torch.float32)
+
+    lin_vel_w = torch.zeros(n, 3)
+    lin_vel_w[:, 2] = torch.tensor(vz, dtype=torch.float32)
+
+    g_b = torch.zeros(n, 3)
+    g_b[:, 2] = -1.0
+
+    site_pos_w = torch.zeros(n, 2, 3)
+    for i, (zl, zr) in enumerate(foot_z):
+        site_pos_w[i, 0, 2] = zl
+        site_pos_w[i, 1, 2] = zr
+
+    qpos = torch.zeros(n, 7)
+    qpos[:, 0:3] = pos_w
+    qpos[:, 3:7] = quat_w
+
+    forces = torch.zeros(n, 2, 3)
+    for i, (fl, fr) in enumerate(foot_forces_z):
+        forces[i, 0, 2] = fl
+        forces[i, 1, 2] = fr
+
+    asset = SimpleNamespace(
+        data=SimpleNamespace(
+            root_link_pos_w=pos_w,
+            root_link_quat_w=quat_w,
+            root_link_lin_vel_w=lin_vel_w,
+            projected_gravity_b=g_b,
+            site_pos_w=site_pos_w,
+            indexing=SimpleNamespace(free_joint_q_adr=torch.arange(7)),
+            data=SimpleNamespace(qpos=qpos),
+        )
+    )
+    sensor = SimpleNamespace(
+        data=SimpleNamespace(
+            current_air_time=torch.tensor(air_times, dtype=torch.float32),
+            force=forces,
+        )
+    )
+    terrain = SimpleNamespace(env_origins=torch.zeros(n, 3))
+
+    class _Scene:
+        def __init__(self):
+            self.terrain = terrain
+            self._items = {"robot": asset, "feet_ground_contact": sensor}
+
+        def __getitem__(self, key):
+            return self._items[key]
+
+    return SimpleNamespace(
+        num_envs=n,
+        device="cpu",
+        step_dt=0.02,
+        scene=_Scene(),
+        episode_length_buf=torch.full((n,), ep_step, dtype=torch.long),
+        extras={"log": {}},
+    )
+
+
+def test_mdp_record_anchor_from_fresh_qpos_and_drift_costs():
+    """record_vertical_jump_anchor reads fresh qpos (even if xquat/xpos are stale),
+    and drift costs / out-of-bounds termination measure displacement from that anchor."""
+    env = _make_mock_vjump_env(
+        air_times=[(0.0, 0.0), (0.0, 0.0)],
+        com_xyz=[(0.30, -0.20, 0.115), (0.0, 0.0, 0.115)],
+        yaws=[0.5, 0.0],
+        ep_step=25,
+    )
+    # Simulate stale root_link_pos_w before sim.forward() while qpos holds new spawn pose.
+    env.scene["robot"].data.root_link_pos_w[0, :2] = torch.tensor([9.9, 9.9])
+    microduck_mdp.record_vertical_jump_anchor(env, env_ids=torch.tensor([0, 1]))
+
+    assert torch.allclose(env._vjump_anchor_xy[0], torch.tensor([0.30, -0.20]))
+    assert torch.isclose(env._vjump_anchor_yaw[0], torch.tensor(0.5), atol=1e-5)
+
+    # Now place env 0 exactly on its anchor, env 1 drifted 0.20 m (> 0.15 m) and yawed 0.3 rad.
+    env.scene["robot"].data.root_link_pos_w[0, :2] = torch.tensor([0.30, -0.20])
+    env.scene["robot"].data.root_link_pos_w[1, :2] = torch.tensor([0.20, 0.0])
+    env.scene["robot"].data.root_link_quat_w[1] = torch.tensor(_yaw_to_quat_wxyz(0.3))
+
+    xy_cost = microduck_mdp.vertical_jump_xy_pos_drift_cost(env)
+    assert torch.isclose(xy_cost[0], torch.tensor(0.0), atol=1e-6)
+    assert torch.isclose(xy_cost[1], torch.tensor(0.20 + 10.0 * 0.04), atol=1e-5)
+
+    yaw_cost = microduck_mdp.vertical_jump_yaw_drift_cost(env)
+    assert torch.isclose(yaw_cost[0], torch.tensor(0.0), atol=1e-6)
+    assert torch.isclose(yaw_cost[1], torch.tensor(0.09), atol=1e-5)
+
+    oob = microduck_mdp.vertical_jump_out_of_bounds(env, max_xy_drift=0.15)
+    assert oob.tolist() == [False, True]
+
+    # Settle gate suppresses out_of_bounds during initial 10 steps.
+    env.episode_length_buf[:] = 5
+    assert microduck_mdp.vertical_jump_out_of_bounds(env, max_xy_drift=0.15).tolist() == [
+        False,
+        False,
+    ]
+
+
+def test_mdp_anchored_jump_rewards_and_feet_clearance():
+    """Jump height, air time, and two-foot minimum clearance require simultaneous flight,
+    staying above crouch gate, and staying on the spawn anchor."""
+    # env 0: grounded tiptoe at 0.145 m -> 0
+    # env 1: airborne on anchor, trunk=0.145 m (+3cm), feet=(0.05, 0.04) -> min=0.04 m -> 1.0
+    # env 2: airborne on anchor, tucked low trunk=0.095 m (<0.105) -> 0 (blocks tuck hack)
+    # env 3: airborne drifted 0.06 m off anchor with xy_std=0.03 -> exp(-4) ≈ 0.0183
+    env = _make_mock_vjump_env(
+        air_times=[(0.0, 0.0), (0.10, 0.12), (0.10, 0.10), (0.10, 0.10)],
+        com_xyz=[
+            (0.0, 0.0, 0.145),
+            (0.0, 0.0, STAND_Z + 0.03),
+            (0.0, 0.0, 0.095),
+            (0.06, 0.0, STAND_Z + 0.03),
+        ],
+        foot_z=[(0.0, 0.0), (0.05, 0.04), (0.05, 0.05), (0.05, 0.04)],
+        ep_step=25,
+    )
+    foot_cfg = SimpleNamespace(name="robot", site_ids=[0, 1])
+
+    at = microduck_mdp.vertical_jump_anchored_air_time(
+        env, sensor_name="feet_ground_contact", xy_std=0.03, yaw_std=0.18
+    )
+    assert at[0].item() == 0.0
+    assert torch.isclose(at[1], torch.tensor(1.5), atol=1e-5)
+    assert at[2].item() == 0.0
+    assert at[3].item() < 0.05  # Heavily suppressed by 3 cm anchor gate
+
+    jh = microduck_mdp.vertical_jump_anchored_height(
+        env, sensor_name="feet_ground_contact", stand_height=STAND_Z, ref_lift=0.03, xy_std=0.03
+    )
+    assert jh[0].item() == 0.0
+    assert torch.isclose(jh[1], torch.tensor(1.0), atol=1e-5)
+    assert jh[2].item() == 0.0
+    assert torch.isclose(jh[3], torch.tensor(math.exp(-4.0)), atol=1e-5)
+
+    fc = microduck_mdp.vertical_jump_feet_clearance(
+        env,
+        sensor_name="feet_ground_contact",
+        min_com_z=0.105,
+        ref_clearance=0.04,
+        xy_std=0.03,
+        asset_cfg=foot_cfg,
+    )
+    assert fc[0].item() == 0.0
+    assert torch.isclose(fc[1], torch.tensor(1.0), atol=1e-5)
+    assert fc[2].item() == 0.0
+    assert torch.isclose(fc[3], torch.tensor(math.exp(-4.0)), atol=1e-5)
+
+
+def test_mdp_bounce_target_and_landing_impact_and_multi_curriculum():
+    """Bounce tracks STAND_Z when amp=0; landing impact taxes ONLY descending spikes (>22 N);
+    multi-param curriculum updates all anchored rewards in lockstep."""
+    # env 0: descending hard landing (total Fz = 32 N > 22 N, vz = -0.5) -> ((32-22)/10)^2 = 1.0
+    # env 1: explosive upward push-off (total Fz = 32 N, vz = +0.5) -> 0.0 (never taxes takeoff!)
+    # env 2: gentle landing (total Fz = 16 N <= 22 N, vz = -0.3) -> 0.0
+    env = _make_mock_vjump_env(
+        air_times=[(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        com_xyz=[(0.0, 0.0, STAND_Z), (0.0, 0.0, STAND_Z), (0.0, 0.0, STAND_Z)],
+        vz=[-0.5, 0.5, -0.3],
+        foot_forces_z=[(16.0, 16.0), (16.0, 16.0), (8.0, 8.0)],
+        ep_step=25,
+    )
+    impact = microduck_mdp.vertical_jump_landing_impact_cost(
+        env, sensor_name="feet_ground_contact", force_threshold=22.0
+    )
+    assert torch.isclose(impact[0], torch.tensor(1.0), atol=1e-5)
+    assert impact[1].item() == 0.0
+    assert impact[2].item() == 0.0
+
+    # Stage 1 (amplitude=0.0): exact STAND_Z upright on anchor scores 1.0
+    b = microduck_mdp.vertical_jump_bounce_target(
+        env, stand_height=STAND_Z, amplitude=0.0, xy_std=0.08
+    )
+    assert torch.allclose(b, torch.ones(3), atol=1e-5)
+
+    # Multi-param curriculum updates all reward terms together
+    terms = {n: SimpleNamespace(params={"xy_std": 0.08}) for n in ("air_time", "jump_height")}
+    cur_env = SimpleNamespace(
+        device="cpu",
+        common_step_counter=STAGE_5A_ITER * NUM_STEPS_PER_ENV,
+        reward_manager=SimpleNamespace(get_term_cfg=lambda name: terms[name]),
+    )
+    out = microduck_mdp.vertical_jump_multi_param_curriculum(
+        cur_env,
+        env_ids=torch.tensor([0]),
+        reward_names=("air_time", "jump_height"),
+        param_name="xy_std",
+        stages=[
+            {"step": 0, "value": 0.080},
+            {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.045},
+            {"step": STAGE_5A_ITER * NUM_STEPS_PER_ENV, "value": 0.030},
+        ],
+    )
+    assert terms["air_time"].params["xy_std"] == 0.030
+    assert terms["jump_height"].params["xy_std"] == 0.030
+    assert torch.isclose(out, torch.tensor([0.030]))
