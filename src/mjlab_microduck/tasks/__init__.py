@@ -310,7 +310,7 @@ _BACKLASH_TASKS = (
     ("Mjlab-RollerSlope-Flat-Backlash-MicroDuck", make_microduck_roller_slope_env_cfg, {}, MicroduckRollerSlopeRlCfg, _BL_ROLLERS),
     ("Mjlab-Run-Flat-Backlash-MicroDuck", make_microduck_run_env_cfg, {}, MicroduckRunRlCfg, _BL_WALK),
     ("Mjlab-Jump-Flat-Backlash-MicroDuck", make_microduck_jump_env_cfg, {}, MicroduckJumpRlCfg, _BL_WALK),
-    ("Mjlab-VerticalJump-Flat-Backlash-MicroDuck", make_microduck_vertical_jump_env_cfg, {}, MicroduckVerticalJumpRlCfg, _BL_GROUNDCONTACT),
+    ("Mjlab-VerticalJump-Flat-Backlash-MicroDuck", make_microduck_vertical_jump_env_cfg, {}, MicroduckVerticalJumpRlCfg, _BL_WALK),
 )
 for _task_id, _make_cfg, _kw, _rl_cfg, _robot_cfg in _BACKLASH_TASKS:
     register_mjlab_task(

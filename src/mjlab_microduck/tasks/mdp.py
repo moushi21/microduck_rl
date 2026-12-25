@@ -8176,30 +8176,25 @@ def _vjump_resolve_site_ids(
     return None
 
 
-def _vjump_head_errors(
+def _vjump_head_back_tilt(
     env: ManagerBasedRlEnv,
     asset: Entity,
     head_site_name: str = "head_imu",
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute (head_tilt_err, head_back_tilt) from ``head_imu`` world quaternion.
+) -> torch.Tensor:
+    """Compute backward head arching (> ~8.5° nose-up) from ``head_imu`` world quaternion.
 
-    Includes a ~12° level deadzone (0.025) and ~8.5° nose-up deadzone (0.15) so
-    small natural takeoff/landing head motion costs strictly 0.0, while backward
-    arching is sharply penalized and gated.
+    Only penalizes BACKWARD arching (beak pitched upward above horizontal: -R[2,2] > 0.15).
+    Natural forward nodding caused by the 280 g (38% mass) head's inertia during vigorous
+    crouch and vertical takeoff (-R[2,2] < 0) returns strictly 0.0 so takeoff is never taxed.
     """
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_head_site_ids", (head_site_name,))
     if site_ids is None:
-        z = torch.zeros(env.num_envs, device=env.device)
-        return z, z
+        return torch.zeros(env.num_envs, device=env.device)
     q = torch.nan_to_num(asset.data.site_quat_w[:, site_ids[0], :], nan=0.0)
-    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
-    # Local X axis world-Z component (up when level)
-    x_axis_z = 2.0 * (x * z - w * y)
-    # Local Z axis world-Z component (-Z is beak forward, so -z_axis_z > 0 = nose pitched up / back-tilted)
+    x, y = q[:, 1], q[:, 2]
+    # Local Z axis world-Z component (-Z is beak forward, so -z_axis_z > 0 = nose pitched UP / back-arched)
     z_axis_z = 1.0 - 2.0 * (x * x + y * y)
-    head_tilt_err = torch.clamp((1.0 - x_axis_z) - 0.025, min=0.0, max=2.0)
-    head_back_tilt = torch.clamp(-z_axis_z - 0.15, min=0.0, max=1.0)
-    return head_tilt_err, head_back_tilt
+    return torch.clamp(-z_axis_z - 0.15, min=0.0, max=1.0)
 
 
 def _vjump_foot_tilt_err(
@@ -8227,16 +8222,19 @@ def _vjump_foot_tilt_err(
 def _vjump_posture_gate(
     env: ManagerBasedRlEnv,
     asset: Entity,
-    head_tilt_std: float = 0.20,
+    head_back_std: float = 0.12,
     foot_tilt_std: float = 0.30,
 ) -> torch.Tensor:
-    """Multiplicative posture gate preventing head back-arch and backward leg-folding hacks."""
+    """Multiplicative posture gate preventing head back-arch and backward leg-folding hacks.
+
+    Returns 1.0 during clean vertical crouch/takeoff (even with inertial forward head nod
+    and up to 35° toe-off foot pitch), while collapsing toward 0 on backward head arching
+    or backward leg folding.
+    """
     gate = torch.ones(env.num_envs, device=env.device)
-    if head_tilt_std > 0.0:
-        head_tilt_err, head_back_tilt = _vjump_head_errors(env, asset)
-        gate = gate * torch.exp(
-            -(head_tilt_err + 2.0 * torch.square(head_back_tilt)) / head_tilt_std
-        )
+    if head_back_std > 0.0:
+        head_back_tilt = _vjump_head_back_tilt(env, asset)
+        gate = gate * torch.exp(-torch.square(head_back_tilt) / head_back_std)
     if foot_tilt_std > 0.0:
         foot_err = _vjump_foot_tilt_err(env, asset)
         gate = gate * torch.exp(-foot_err / foot_tilt_std)
@@ -8247,12 +8245,11 @@ def vertical_jump_head_backtilt_cost(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0; pair with negative weight) penalizing head tilt and especially backward arching."""
+    """Cost (>= 0; pair with negative weight) penalizing ONLY backward head arching."""
     asset: Entity = env.scene[asset_cfg.name]
-    head_tilt_err, head_back_tilt = _vjump_head_errors(env, asset)
-    cost = head_tilt_err + 3.0 * torch.square(head_back_tilt)
+    head_back_tilt = _vjump_head_back_tilt(env, asset)
     env.extras["log"]["Metrics/vjump_head_backtilt"] = torch.mean(head_back_tilt)
-    return cost
+    return 3.0 * torch.square(head_back_tilt)
 
 
 def vertical_jump_foot_tilt_cost(

@@ -10,10 +10,9 @@ import torch
 
 from mjlab_microduck.robot.microduck_constants import (
     BACKLASH_HOME_FRAME,
-    MICRODUCK_BACKLASH_ROBOT_CFG,
-    MICRODUCK_STANDUP_ROBOT_CFG,
-    get_backlash_spec,
-    get_standup_spec,
+    MICRODUCK_WALK_BACKLASH_ROBOT_CFG,
+    get_walk_backlash_spec,
+    get_walk_spec,
 )
 from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks.backlash import make_backlash_variant
@@ -71,11 +70,8 @@ def test_vertical_jump_bam_nan_guards_and_anchor_event_order():
         )
     assert cfg.terminations["nan_state"].params.get("sensor_names") == (
         "feet_ground_contact",
-        "body_ground_contact",
     )
-    assert cfg.terminations["body_ground_touch"].func is (
-        microduck_mdp.vertical_jump_body_ground_touch
-    )
+    assert "body_ground_touch" not in cfg.terminations
     assert cfg.terminations["out_of_jump_bounds"].func is (
         microduck_mdp.vertical_jump_out_of_bounds
     )
@@ -87,11 +83,12 @@ def test_vertical_jump_reward_signs_and_strict_head_foot_config():
     cfg = make_microduck_vertical_jump_env_cfg()
     r = cfg.rewards
     assert STAND_Z == 0.115
-    assert ALLOW_SOFT_NECK_PITCH is False
-    assert max(HEAD_POSE_STD) <= 0.20
+    assert ALLOW_SOFT_NECK_PITCH is True
+    assert HEAD_POSE_STD[0] > HEAD_POSE_STD[2]
+    assert HEAD_POSE_STD[1] > HEAD_POSE_STD[3]
     assert r["head_pose_tracking"].params["std"] == HEAD_POSE_STD
-    # Regression guard: keep standing annuity small (~1.15/step) so standing still cannot beat jumping.
-    assert r["upright"].weight + r["pose"].weight + r["head_pose_tracking"].weight <= 1.5
+    # Regression guard: keep standing annuity small (~1.10/step) so standing still cannot beat jumping.
+    assert r["upright"].weight + r["pose"].weight + r["head_pose_tracking"].weight <= 1.25
     assert r["head_backtilt"].func is microduck_mdp.vertical_jump_head_backtilt_cost
     assert r["head_backtilt"].weight < 0.0
     assert r["foot_tilt"].func is microduck_mdp.vertical_jump_foot_tilt_cost
@@ -220,13 +217,13 @@ def test_vertical_jump_rl_cfg_and_task_registration():
     assert make_fn is make_microduck_vertical_jump_env_cfg
     assert kw == {}
     assert rl_cfg is MicroduckVerticalJumpRlCfg
-    assert robot_cfg is MICRODUCK_BACKLASH_ROBOT_CFG
+    assert robot_cfg is MICRODUCK_WALK_BACKLASH_ROBOT_CFG
 
     for play in (False, True):
         reg_base = load_env_cfg("Mjlab-VerticalJump-Flat-MicroDuck", play=play)
-        assert reg_base.scene.entities["robot"].spec_fn is get_standup_spec
+        assert reg_base.scene.entities["robot"].spec_fn is get_walk_spec
         reg_bl = load_env_cfg("Mjlab-VerticalJump-Flat-Backlash-MicroDuck", play=play)
-        assert reg_bl.scene.entities["robot"].spec_fn is get_backlash_spec
+        assert reg_bl.scene.entities["robot"].spec_fn is get_walk_backlash_spec
     assert (
         load_rl_cfg("Mjlab-VerticalJump-Flat-Backlash-MicroDuck").experiment_name
         == "vertical_jump"
@@ -236,11 +233,11 @@ def test_vertical_jump_rl_cfg_and_task_registration():
 def test_vertical_jump_backlash_variant_preserves_invariants():
     base_cfg = make_microduck_vertical_jump_env_cfg()
     bl_cfg = make_backlash_variant(
-        make_microduck_vertical_jump_env_cfg(), MICRODUCK_BACKLASH_ROBOT_CFG
+        make_microduck_vertical_jump_env_cfg(), MICRODUCK_WALK_BACKLASH_ROBOT_CFG
     )
     vel_cfg = make_microduck_velocity_env_cfg()
 
-    assert bl_cfg.scene.entities["robot"] is MICRODUCK_BACKLASH_ROBOT_CFG
+    assert bl_cfg.scene.entities["robot"] is MICRODUCK_WALK_BACKLASH_ROBOT_CFG
     assert bl_cfg.scene.entities["robot"].init_state is BACKLASH_HOME_FRAME
 
     for grp in ("actor", "critic"):
@@ -268,10 +265,10 @@ def test_vertical_jump_backlash_variant_preserves_invariants():
     )
 
 
-@pytest.mark.parametrize("spec_fn", [get_standup_spec, get_backlash_spec])
-def test_vertical_jump_selectors_resolve_on_groundcontact_and_backlash_mjcf(spec_fn):
+@pytest.mark.parametrize("spec_fn", [get_walk_spec, get_walk_backlash_spec])
+def test_vertical_jump_selectors_resolve_on_walk_and_backlash_mjcf(spec_fn):
     model = spec_fn().compile()
-    is_backlash = spec_fn is get_backlash_spec
+    is_backlash = spec_fn is get_walk_backlash_spec
 
     articulated = [
         mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j)
@@ -287,7 +284,7 @@ def test_vertical_jump_selectors_resolve_on_groundcontact_and_backlash_mjcf(spec
     assert len(backlash_joints) == (14 if is_backlash else 0)
 
     bl_cfg = make_backlash_variant(
-        make_microduck_vertical_jump_env_cfg(), MICRODUCK_BACKLASH_ROBOT_CFG
+        make_microduck_vertical_jump_env_cfg(), MICRODUCK_WALK_BACKLASH_ROBOT_CFG
     )
     pose_pats = [
         re.compile(p) for p in bl_cfg.rewards["pose"].params["asset_cfg"].joint_names
@@ -309,7 +306,7 @@ def test_vertical_jump_selectors_resolve_on_groundcontact_and_backlash_mjcf(spec
     body_names = [
         mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, b) for b in range(model.nbody)
     ]
-    assert {"trunk_base", "hip_l", "hip_l_2", "leg", "leg_2", "jaw_soft"} <= set(body_names)
+    assert "trunk_base" in body_names
     for pat in HEAD_BODY_NAMES:
         rx = re.compile(f"^{pat}$")
         assert any(b and rx.match(b) for b in body_names), f"Unmatched head body: {pat}"
@@ -537,10 +534,14 @@ def test_mdp_bounce_target_and_landing_impact_and_multi_curriculum():
 
 
 def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
-    """Natural 30-deg toe-off stays 0 cost (no floor glue), while 90-deg head arch or
-    backward leg fold triggers high cost and crushes aerial jump reward."""
+    """Inertial 50-deg forward head nod + 30-deg toe-off stay 0 cost & 1.0 gate (no takeoff tax),
+    while 90-deg backward head arch or backward leg fold triggers high cost and crushes jump reward."""
     s2 = math.sqrt(0.5)
     head_level = [s2, 0.0, -s2, 0.0]
+    # Natural 50-deg forward head nod during vigorous crouch/takeoff (Y-rot by -40 deg):
+    # -R[2,2] = -(1 - 2*sin^2(-20°)) = -0.766 < 0 -> strictly 0 back-tilt!
+    head_nod_50 = [math.cos(math.radians(-20.0)), 0.0, math.sin(math.radians(-20.0)), 0.0]
+    # Backward 90-deg head arch (beak straight UP): -R[2,2] = +1.0 -> back_tilt = 0.85
     head_arched_90 = [0.0, 0.0, -1.0, 0.0]
     foot_flat = [1.0, 0.0, 0.0, 0.0]
     # Natural 30-deg toe-off pitch (inside 35-deg deadzone): 1 - cos(30°) = 0.134 < 0.18 -> 0 cost
@@ -548,7 +549,7 @@ def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
     # Extreme 90-deg backward leg fold: 1 - cos(90°) - 0.18 = 0.82 per foot -> 1.64 total
     foot_vertical = [s2, 0.0, s2, 0.0]
 
-    # env 0: clean jump with 30-deg toe-off + level head
+    # env 0: clean jump with 50-deg inertial forward head nod + 30-deg toe-off
     # env 1: head arched 90 deg backward + flat feet
     # env 2: level head + both soles folded 90 deg vertical
     env = _make_mock_vjump_env(
@@ -562,7 +563,7 @@ def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
     )
     site_quats = torch.tensor(
         [
-            [foot_toeoff_30, foot_toeoff_30, head_level],
+            [foot_toeoff_30, foot_toeoff_30, head_nod_50],
             [foot_flat, foot_flat, head_arched_90],
             [foot_vertical, foot_vertical, head_level],
         ],
@@ -572,8 +573,8 @@ def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
     env.scene["robot"].site_name_to_id = {"left_foot": 0, "right_foot": 1, "head_imu": 2}
 
     head_cost = microduck_mdp.vertical_jump_head_backtilt_cost(env)
-    assert torch.isclose(head_cost[0], torch.tensor(0.0), atol=1e-5)
-    assert head_cost[1].item() > 2.5  # Strong back-arch penalty
+    assert torch.isclose(head_cost[0], torch.tensor(0.0), atol=1e-5)  # 50-deg forward nod is free!
+    assert head_cost[1].item() > 2.0  # Strong backward-arch penalty
     assert torch.isclose(head_cost[2], torch.tensor(0.0), atol=1e-5)
 
     foot_cost = microduck_mdp.vertical_jump_foot_tilt_cost(env)
@@ -584,20 +585,6 @@ def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
     jh = microduck_mdp.vertical_jump_anchored_height(
         env, sensor_name="feet_ground_contact", stand_height=STAND_Z, ref_lift=0.03
     )
-    assert torch.isclose(jh[0], torch.tensor(1.0), atol=1e-5)
-    assert jh[1].item() < 0.01  # Head arch crushes jump height reward
+    assert torch.isclose(jh[0], torch.tensor(1.0), atol=1e-5)  # 100% reward preserved!
+    assert jh[1].item() < 0.01  # Head back-arch crushes jump height reward
     assert jh[2].item() < 0.01  # Backward leg fold crushes jump height reward
-
-    # Body ground touch termination
-    body_sensor = SimpleNamespace(
-        data=SimpleNamespace(found=torch.tensor([[0], [1], [0]], dtype=torch.long))
-    )
-    env.scene._items["body_ground_contact"] = body_sensor
-    touched = microduck_mdp.vertical_jump_body_ground_touch(env)
-    assert touched.tolist() == [False, True, False]
-    env.episode_length_buf[:] = 5
-    assert microduck_mdp.vertical_jump_body_ground_touch(env).tolist() == [
-        False,
-        False,
-        False,
-    ]

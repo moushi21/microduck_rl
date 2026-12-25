@@ -3,8 +3,8 @@
 Virtual jump-rope task — continuous two-footed vertical jumping strictly on the
 spawn spot, pushing toward Microduck's maximum jump height and two-foot ground
 clearance without arms. Registered both as ``Mjlab-VerticalJump-Flat-MicroDuck``
-(``robot_groundcontact.xml``) and its ±1° serial-play backlash twin
-``Mjlab-VerticalJump-Flat-Backlash-MicroDuck`` (``robot_groundcontact_backlash.xml``),
+(``robot_walk.xml``) and its ±1° serial-play backlash twin
+``Mjlab-VerticalJump-Flat-Backlash-MicroDuck`` (``robot_walk_backlash.xml``),
 preserving the shared 61D actor observation and 14D action contract for real
 hardware ONNX deployment.
 
@@ -46,23 +46,23 @@ NUM_STEPS_PER_ENV = 24
 STAND_Z = 0.115  # Empirically measured Microduck standing trunk height on flat ground (m)
 
 # Five-stage curriculum iteration boundaries (env steps = iter * 24).
-STAGE_2_ITER = 300    # Shallow in-place bounce (ankle + knee)
-STAGE_3_ITER = 800    # Deep countermovement extension -> first liftoff
-STAGE_4_ITER = 1500   # Free-cadence low continuous in-place jumping
-STAGE_5A_ITER = 3500  # Height & clearance pursuit + strict 3 cm anchor
-STAGE_5B_ITER = 4800  # Peak vertical height & clearance push
+STAGE_2_ITER = 200    # Shallow in-place bounce (ankle + knee)
+STAGE_3_ITER = 500    # Deep countermovement extension -> first liftoff
+STAGE_4_ITER = 1000   # Free-cadence low continuous in-place jumping
+STAGE_5A_ITER = 3000  # Height & clearance pursuit + strict 3 cm anchor
+STAGE_5B_ITER = 4500  # Peak vertical height & clearance push
 
 # Maximum allowed horizontal drift from spawn XY anchor before termination (m).
 MAX_XY_DRIFT_M = 0.15
 
 # Head/neck posture toggle:
-#   False (default) -> keep head near HOME with small shock-absorbing give;
-#                      backward arching is blocked via negative cost + posture gate
-#                      (keeping positive standing annuity low so jumping always wins).
-#   True            -> slightly wider sagittal pitch compliance for ablation.
-ALLOW_SOFT_NECK_PITCH = False
+#   True (default) -> allow natural inertial forward head nod / landing shock absorption
+#                     while head_backtilt cost + posture gate strictly block backward arching
+#                     and head_yaw/head_roll stay tightly locked (0.08 rad).
+#   False          -> tighter sagittal tracking for ablation.
+ALLOW_SOFT_NECK_PITCH = True
 HEAD_POSE_STD = (
-    (0.25, 0.18, 0.08, 0.08) if ALLOW_SOFT_NECK_PITCH else (0.18, 0.14, 0.08, 0.08)
+    (0.35, 0.25, 0.08, 0.08) if ALLOW_SOFT_NECK_PITCH else (0.15, 0.12, 0.08, 0.08)
 )
 
 # Stationary task — zero turn-in-place fraction.
@@ -147,7 +147,7 @@ from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 from mjlab.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
 from mjlab.utils.noise import UniformNoiseCfg as Unoise
 
-from mjlab_microduck.robot.microduck_constants import MICRODUCK_STANDUP_ROBOT_CFG
+from mjlab_microduck.robot.microduck_constants import MICRODUCK_WALK_ROBOT_CFG
 from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg, SYMMETRY_CFG
 
@@ -240,22 +240,6 @@ def make_microduck_vertical_jump_env_cfg(
         num_slots=1,
     )
 
-    # Non-foot body ground contact sensor (robot_groundcontact.xml): detects
-    # trunk or head touchdown so belly/head landings terminate immediately
-    # instead of sinking into the floor (shins excluded so deep crouch never trips it).
-    body_ground_cfg = ContactSensorCfg(
-        name="body_ground_contact",
-        primary=ContactMatch(
-            mode="body",
-            pattern=r"^(trunk_base|jaw_soft)$",
-            entity="robot",
-        ),
-        secondary=ContactMatch(mode="body", pattern="terrain"),
-        fields=("found",),
-        reduce="none",
-        num_slots=1,
-    )
-
     # Per-foot terrain-height ray sensor driving critic foot_height obs.
     foot_height_scan_cfg = TerrainHeightSensorCfg(
         name="foot_height_scan",
@@ -278,12 +262,11 @@ def make_microduck_vertical_jump_env_cfg(
     # 8 s episodes cover ~12–20 consecutive jump-rope cycles in place.
     cfg.episode_length_s = 8.0
 
-    # Robot setup (groundcontact model: real floor collisions on legs/trunk/head)
-    cfg.scene.entities = {"robot": MICRODUCK_STANDUP_ROBOT_CFG}
+    # Robot setup (walk model — parity with Jump/Run tasks and fast Backlash training)
+    cfg.scene.entities = {"robot": MICRODUCK_WALK_ROBOT_CFG}
     cfg.scene.sensors = (
         feet_ground_cfg,
         self_collision_cfg,
-        body_ground_cfg,
         foot_height_scan_cfg,
     )
     cfg.viewer.body_name = "trunk_base"
@@ -495,21 +478,15 @@ def make_microduck_vertical_jump_env_cfg(
     cfg.terminations["nan_state"] = TerminationTermCfg(
         func=microduck_mdp.robot_state_is_nan,
         time_out=False,
-        params={"sensor_names": (feet_ground_cfg.name, body_ground_cfg.name)},
+        params={"sensor_names": (feet_ground_cfg.name,)},
     )
     cfg.terminations["fell_over"].params["limit_angle"] = math.radians(45.0)
     # Deep countermovement reaches ~0.075–0.085 m trunk z; 0.060 m allows full crouch
-    # while catching trunk collapse.
+    # while catching trunk collapse on robot_walk.xml.
     cfg.terminations["base_too_low"] = TerminationTermCfg(
         func=mdp.root_height_below_minimum,
         time_out=False,
         params={"minimum_height": 0.060},
-    )
-    # Terminate immediately if trunk, hips, shins, or head touch the ground.
-    cfg.terminations["body_ground_touch"] = TerminationTermCfg(
-        func=microduck_mdp.vertical_jump_body_ground_touch,
-        time_out=False,
-        params={"sensor_name": body_ground_cfg.name},
     )
     # Hard jump-rope ring boundary: terminate if robot wanders > 15 cm from spawn spot.
     cfg.terminations["out_of_jump_bounds"] = TerminationTermCfg(
@@ -766,7 +743,7 @@ def make_microduck_vertical_jump_env_cfg(
     # large annuity; backward head arching is prevented by head_backtilt cost + posture gate.
     cfg.rewards["head_pose_tracking"] = RewardTermCfg(
         func=microduck_mdp.head_pose_tracking,
-        weight=0.30,
+        weight=0.25,
         params={"command_name": "head_pose", "std": HEAD_POSE_STD},
     )
     cfg.rewards["head_lateral_vel"] = RewardTermCfg(
