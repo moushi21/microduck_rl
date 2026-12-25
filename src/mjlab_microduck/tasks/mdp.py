@@ -8183,10 +8183,9 @@ def _vjump_head_errors(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute (head_tilt_err, head_back_tilt) from ``head_imu`` world quaternion.
 
-    Measured on Microduck walk/groundcontact MJCF at HOME:
-      - ``head_imu`` local X axis points world +Z (up) -> R[2,0] = 2*(x*z - w*y) ≈ +1.0.
-      - ``head_imu`` local -Z axis points world +X (beak forward) -> -R[2,2] ≈ 0.0;
-        tilting the head backward (nose/beak up) drives -R[2,2] > 0 (≈ +1 at 90°).
+    Includes a ~12° level deadzone (0.025) and ~8.5° nose-up deadzone (0.15) so
+    small natural takeoff/landing head motion costs strictly 0.0, while backward
+    arching is sharply penalized and gated.
     """
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_head_site_ids", (head_site_name,))
     if site_ids is None:
@@ -8198,8 +8197,8 @@ def _vjump_head_errors(
     x_axis_z = 2.0 * (x * z - w * y)
     # Local Z axis world-Z component (-Z is beak forward, so -z_axis_z > 0 = nose pitched up / back-tilted)
     z_axis_z = 1.0 - 2.0 * (x * x + y * y)
-    head_tilt_err = torch.clamp(1.0 - x_axis_z, min=0.0, max=2.0)
-    head_back_tilt = torch.clamp(-z_axis_z - 0.10, min=0.0, max=1.0)
+    head_tilt_err = torch.clamp((1.0 - x_axis_z) - 0.025, min=0.0, max=2.0)
+    head_back_tilt = torch.clamp(-z_axis_z - 0.15, min=0.0, max=1.0)
     return head_tilt_err, head_back_tilt
 
 
@@ -8207,14 +8206,13 @@ def _vjump_foot_tilt_err(
     env: ManagerBasedRlEnv,
     asset: Entity,
     foot_site_names: tuple[str, str] = ("left_foot", "right_foot"),
+    deadzone: float = 0.18,
 ) -> torch.Tensor:
-    """Compute summed sole tilt error (in [0, 4]) across left and right foot sites.
+    """Compute summed sole tilt error above a ~35° deadzone (cos 35° ≈ 0.82 -> 1-cos ≈ 0.18).
 
-    Measured on Microduck walk/groundcontact MJCF at HOME:
-      - Both ``left_foot`` and ``right_foot`` local Z axes point world +Z (up)
-        when soles are flat -> R[2,2] = 1 - 2*(x^2 + y^2) ≈ +1.0.
-      - Folding legs backward so soles face vertically rearward gives R[2,2] ≈ 0.0
-        (err ≈ 1.0 per foot, 2.0 total).
+    Natural toe-off plantarflexion (0–35°) scores strictly 0.0 so feet are never
+    glued to the floor, while extreme backward leg-folding (45–90°, soles vertical)
+    triggers strong penalty and crushes aerial jump rewards.
     """
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_foot_site_ids", foot_site_names)
     if site_ids is None:
@@ -8222,15 +8220,15 @@ def _vjump_foot_tilt_err(
     q = torch.nan_to_num(asset.data.site_quat_w[:, site_ids, :], nan=0.0)  # (N, 2, 4)
     x, y = q[:, :, 1], q[:, :, 2]
     z_axis_z = 1.0 - 2.0 * (x * x + y * y)  # (N, 2)
-    per_foot_err = torch.clamp(1.0 - z_axis_z, min=0.0, max=2.0)
+    per_foot_err = torch.clamp((1.0 - z_axis_z) - deadzone, min=0.0, max=2.0)
     return torch.sum(per_foot_err, dim=1)
 
 
 def _vjump_posture_gate(
     env: ManagerBasedRlEnv,
     asset: Entity,
-    head_tilt_std: float = 0.15,
-    foot_tilt_std: float = 0.25,
+    head_tilt_std: float = 0.20,
+    foot_tilt_std: float = 0.30,
 ) -> torch.Tensor:
     """Multiplicative posture gate preventing head back-arch and backward leg-folding hacks."""
     gate = torch.ones(env.num_envs, device=env.device)
@@ -8355,7 +8353,8 @@ def vertical_jump_bounce_target(
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
-    posture_gate = _vjump_posture_gate(env, asset)
+    # Keep head level during bounce; do not gate foot pitch while pushing off the ground.
+    posture_gate = _vjump_posture_gate(env, asset, foot_tilt_std=0.0)
 
     step_dt = float(getattr(env, "step_dt", 0.02))
     t = torch.clamp(env.episode_length_buf.float() - 10.0, min=0.0) * step_dt
@@ -8524,7 +8523,8 @@ def vertical_jump_takeoff_velocity(
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
-    posture_gate = _vjump_posture_gate(env, asset)
+    # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head arch only.
+    posture_gate = _vjump_posture_gate(env, asset, foot_tilt_std=0.0)
 
     in_band = ((com_z > min_height) & (com_z < max_height)).float()
     settle_gate = (env.episode_length_buf > 10).float()

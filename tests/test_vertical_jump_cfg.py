@@ -83,14 +83,15 @@ def test_vertical_jump_bam_nan_guards_and_anchor_event_order():
 
 
 def test_vertical_jump_reward_signs_and_strict_head_foot_config():
-    """Positive task rewards >= 0; every cost term <= 0; head/foot anti-arch guards wired."""
+    """Positive task rewards >= 0; every cost term <= 0; standing annuity stays small so jumping wins."""
     cfg = make_microduck_vertical_jump_env_cfg()
     r = cfg.rewards
     assert STAND_Z == 0.115
     assert ALLOW_SOFT_NECK_PITCH is False
-    assert max(HEAD_POSE_STD) <= 0.15
+    assert max(HEAD_POSE_STD) <= 0.20
     assert r["head_pose_tracking"].params["std"] == HEAD_POSE_STD
-    assert r["head_pose_tracking"].weight >= 2.0
+    # Regression guard: keep standing annuity small (~1.15/step) so standing still cannot beat jumping.
+    assert r["upright"].weight + r["pose"].weight + r["head_pose_tracking"].weight <= 1.5
     assert r["head_backtilt"].func is microduck_mdp.vertical_jump_head_backtilt_cost
     assert r["head_backtilt"].weight < 0.0
     assert r["foot_tilt"].func is microduck_mdp.vertical_jump_foot_tilt_cost
@@ -536,18 +537,18 @@ def test_mdp_bounce_target_and_landing_impact_and_multi_curriculum():
 
 
 def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
-    """Arching the head backward or folding soles vertical must trigger high costs and crush jump reward."""
-    # Level head_imu quat: Y-rot by -90 deg -> local X = +Z, local -Z = +X (beak forward)
+    """Natural 30-deg toe-off stays 0 cost (no floor glue), while 90-deg head arch or
+    backward leg fold triggers high cost and crushes aerial jump reward."""
     s2 = math.sqrt(0.5)
     head_level = [s2, 0.0, -s2, 0.0]
-    # Head arched 90 deg backward (beak straight UP): identity quat -> local X = +X, local -Z = -Z...
-    # Wait: Y-rot by -180 deg gives q=[0, 0, -1, 0]: R[2,0]=0, R[2,2]=-1 -> -R[2,2]=+1 (beak straight UP!)
     head_arched_90 = [0.0, 0.0, -1.0, 0.0]
     foot_flat = [1.0, 0.0, 0.0, 0.0]
-    # Foot folded 90 deg backward (sole vertical): Y-rot by 90 deg -> R[2,2]=0
+    # Natural 30-deg toe-off pitch (inside 35-deg deadzone): 1 - cos(30°) = 0.134 < 0.18 -> 0 cost
+    foot_toeoff_30 = [math.cos(math.radians(15.0)), 0.0, math.sin(math.radians(15.0)), 0.0]
+    # Extreme 90-deg backward leg fold: 1 - cos(90°) - 0.18 = 0.82 per foot -> 1.64 total
     foot_vertical = [s2, 0.0, s2, 0.0]
 
-    # env 0: clean jump (level head + flat feet)
+    # env 0: clean jump with 30-deg toe-off + level head
     # env 1: head arched 90 deg backward + flat feet
     # env 2: level head + both soles folded 90 deg vertical
     env = _make_mock_vjump_env(
@@ -561,7 +562,7 @@ def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
     )
     site_quats = torch.tensor(
         [
-            [foot_flat, foot_flat, head_level],
+            [foot_toeoff_30, foot_toeoff_30, head_level],
             [foot_flat, foot_flat, head_arched_90],
             [foot_vertical, foot_vertical, head_level],
         ],
@@ -572,13 +573,13 @@ def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
 
     head_cost = microduck_mdp.vertical_jump_head_backtilt_cost(env)
     assert torch.isclose(head_cost[0], torch.tensor(0.0), atol=1e-5)
-    assert head_cost[1].item() > 3.0  # Strong back-arch penalty
+    assert head_cost[1].item() > 2.5  # Strong back-arch penalty
     assert torch.isclose(head_cost[2], torch.tensor(0.0), atol=1e-5)
 
     foot_cost = microduck_mdp.vertical_jump_foot_tilt_cost(env)
-    assert torch.isclose(foot_cost[0], torch.tensor(0.0), atol=1e-5)
+    assert torch.isclose(foot_cost[0], torch.tensor(0.0), atol=1e-5)  # 30-deg toe-off is free!
     assert torch.isclose(foot_cost[1], torch.tensor(0.0), atol=1e-5)
-    assert torch.isclose(foot_cost[2], torch.tensor(2.0), atol=1e-5)
+    assert torch.isclose(foot_cost[2], torch.tensor(1.64), atol=1e-4)
 
     jh = microduck_mdp.vertical_jump_anchored_height(
         env, sensor_name="feet_ground_contact", stand_height=STAND_Z, ref_lift=0.03
