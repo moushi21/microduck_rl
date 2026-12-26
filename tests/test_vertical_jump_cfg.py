@@ -173,21 +173,26 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert hb_stages[1] == {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.20}
     assert hb_stages[2] == {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.12}
 
-    # Anchor gates stay OFF until Stage 3, then tighten down to 3.0 cm
+    # Anchor gates stay OFF until Stage 3, then tighten smoothly (25 -> 18 -> 14 cm)
+    # so 61D blind proprioceptive policies never hit a reward cliff / suicide-reset hack.
     xy_stages = c["anchor_xy_std"].params["stages"]
     assert xy_stages[0] == {"step": 0, "value": 0.0}
-    assert xy_stages[1]["step"] == STAGE_3_ITER * NUM_STEPS_PER_ENV
-    assert xy_stages[-1]["value"] == 0.030
-    assert xy_stages[1]["value"] > xy_stages[2]["value"] > xy_stages[3]["value"]
+    assert xy_stages[1] == {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.25}
+    assert xy_stages[-1]["value"] == 0.14
+    assert xy_stages[1]["value"] > xy_stages[2]["value"] > xy_stages[3]["value"] >= 0.12
 
-    # All cost curricula stay <= 0 throughout and intensify after discovery
+    # All cost curricula stay <= 0 throughout and intensify after discovery;
+    # xy_pos_drift stays moderate (>= -3.0) while base_xy_vel_penalty & termination_penalty
+    # drive clean in-place vertical push-off without suicide resets.
     for cur_name, rew_name in (
         ("single_foot_air_weight", "single_foot_air"),
         ("head_backtilt_weight", "head_backtilt"),
         ("foot_tilt_weight", "foot_tilt"),
         ("head_lateral_vel_weight", "head_lateral_vel"),
+        ("base_xy_vel_weight", "base_xy_vel_penalty"),
         ("xy_pos_drift_weight", "xy_pos_drift"),
         ("yaw_drift_weight", "yaw_drift"),
+        ("termination_penalty_weight", "termination_penalty"),
         ("landing_impact_weight", "landing_impact"),
         ("action_rate_weight", "action_rate_l2"),
     ):
@@ -195,12 +200,17 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         assert ws[0]["weight"] == r[rew_name].weight
         assert all(s["weight"] <= 0.0 for s in ws), cur_name
         assert ws[-1]["weight"] < ws[0]["weight"], cur_name
+    assert c["xy_pos_drift_weight"].params["weight_stages"][-1]["weight"] >= -3.0
+    assert c["base_xy_vel_weight"].params["weight_stages"][-1]["weight"] == -8.0
+    assert c["termination_penalty_weight"].params["weight_stages"][-1]["weight"] == -160.0
 
     # Play mode evaluates directly at Stage 5 final targets and spawns cleanly at origin
     play_cfg = make_microduck_vertical_jump_env_cfg(play=True)
     assert play_cfg.rewards["jump_height"].weight == jh_stages[-1]["weight"]
     assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
-    assert play_cfg.rewards["air_time"].params["xy_std"] == 0.030
+    assert play_cfg.rewards["base_xy_vel_penalty"].weight == -8.0
+    assert play_cfg.rewards["termination_penalty"].weight == -160.0
+    assert play_cfg.rewards["air_time"].params["xy_std"] == 0.14
     assert play_cfg.rewards["air_time"].params["head_back_std"] == 0.12
     assert play_cfg.rewards["air_time"].params["foot_tilt_std"] == 0.30
     assert play_cfg.events["reset_base"].params["pose_range"]["x"] == (0.0, 0.0)
