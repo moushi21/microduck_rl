@@ -8367,6 +8367,9 @@ def vertical_jump_anchored_air_time(
     sensor_name: str,
     threshold_min: float = 0.0,
     threshold_max: float = 0.50,
+    flat_bonus: float = 0.0,
+    ref_air: float = 0.08,
+    quad_scale: float = 1.5,
     min_com_z: float = 0.100,
     xy_std: float = 0.08,
     yaw_std: float = 0.40,
@@ -8374,7 +8377,13 @@ def vertical_jump_anchored_air_time(
     foot_tilt_std: float = 0.30,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Simultaneous two-foot flight duration reward multiplied by upright + anchor + posture gates."""
+    """Simultaneous two-foot flight duration reward (thresholded + superlinear) with posture/anchor gates.
+
+    Only flight time exceeding ``threshold_min`` earns superlinear reward
+    ``(excess / ref_air) + quad_scale * (excess / ref_air)^2`` (plus an optional
+    Stage-1 discovery ``flat_bonus`` annealed to 0 in Stage 2+), so high-frequency
+    tiptoe micro-vibrations earn near zero while genuine deep-crouch leaps dominate.
+    """
     from mjlab.sensor import ContactSensor
 
     sensor: ContactSensor = env.scene[sensor_name]
@@ -8396,10 +8405,9 @@ def vertical_jump_anchored_air_time(
         env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
     )
 
-    clamped_air = torch.clamp(min_air_time, min=0.0, max=threshold_max)
-    air_score = both_in_air * (0.5 + clamped_air / 0.10)
-    if threshold_min > 0.0:
-        air_score = air_score + (min_air_time >= threshold_min).float() * 0.5
+    excess_air = torch.clamp(min_air_time - threshold_min, min=0.0, max=threshold_max)
+    norm_air = excess_air / ref_air
+    air_score = both_in_air * (flat_bonus + norm_air + quad_scale * torch.square(norm_air))
 
     settle_gate = (env.episode_length_buf > 10).float()
     air_reward = (
@@ -8420,15 +8428,21 @@ def vertical_jump_anchored_height(
     env: ManagerBasedRlEnv,
     sensor_name: str,
     stand_height: float = 0.115,
+    min_lift: float = 0.0,
     ref_lift: float = 0.03,
     max_lift: float = 0.12,
+    quad_scale: float = 1.5,
     xy_std: float = 0.08,
     yaw_std: float = 0.40,
     head_back_std: float = 0.12,
     foot_tilt_std: float = 0.30,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Airborne trunk height lift above ``stand_height`` gated by both-feet-air + upright + anchor + posture."""
+    """Airborne trunk height lift above ``stand_height + min_lift`` with superlinear scaling.
+
+    Logs raw ``lift_m`` to ``Metrics/jump_lift_*`` for apples-to-apples run comparison,
+    while rewarding only lift exceeding ``min_lift`` (eliminating tiptoe elevation exploits).
+    """
     from mjlab.sensor import ContactSensor
 
     sensor: ContactSensor = env.scene[sensor_name]
@@ -8449,30 +8463,37 @@ def vertical_jump_anchored_height(
     )
 
     lift_m = torch.clamp(com_z - stand_height, min=0.0, max=max_lift)
+    excess_lift = torch.clamp(lift_m - min_lift, min=0.0, max=max_lift)
+    norm_lift = excess_lift / ref_lift
+    lift_score = norm_lift + quad_scale * torch.square(norm_lift)
+
     settle_gate = (env.episode_length_buf > 10).float()
     env.extras["log"]["Metrics/jump_lift_mean"] = torch.mean(lift_m * both_in_air * settle_gate)
     env.extras["log"]["Metrics/jump_lift_max"] = torch.max(lift_m * both_in_air * settle_gate)
 
-    return both_in_air * (lift_m / ref_lift) * upright_gate * anchor_gate * posture_gate * settle_gate
+    return both_in_air * lift_score * upright_gate * anchor_gate * posture_gate * settle_gate
 
 
 def vertical_jump_feet_clearance(
     env: ManagerBasedRlEnv,
     sensor_name: str,
     min_com_z: float = 0.105,
-    ref_clearance: float = 0.04,
+    min_clearance: float = 0.0,
+    ref_clearance: float = 0.03,
     max_clearance: float = 0.15,
+    quad_scale: float = 1.5,
     xy_std: float = 0.08,
     yaw_std: float = 0.40,
     head_back_std: float = 0.12,
     foot_tilt_std: float = 0.30,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Virtual jump-rope clearance: minimum ground clearance across BOTH foot sites while airborne.
+    """Virtual jump-rope clearance: thresholded superlinear minimum clearance across BOTH feet.
 
     Measures ``min(z_left_foot, z_right_foot) - terrain_z`` strictly when BOTH feet are
-    airborne AND the trunk stays above ``min_com_z`` (preventing floor-level knee-tuck hacks),
-    multiplied by upright, anchor, and posture gates.
+    airborne AND the trunk stays above ``min_com_z``. Logs raw ``min_foot_z`` to
+    ``Metrics/vjump_foot_clearance_*`` while rewarding only clearance exceeding
+    ``min_clearance`` (eliminating tiptoe heel-lift clearance farming).
     """
     from mjlab.sensor import ContactSensor
 
@@ -8489,6 +8510,9 @@ def vertical_jump_feet_clearance(
         asset.data.site_pos_w[:, asset_cfg.site_ids, 2] - origin_z.unsqueeze(1), nan=0.0
     )
     min_foot_z = torch.clamp(torch.min(foot_z, dim=1).values, min=0.0, max=max_clearance)
+    excess_clearance = torch.clamp(min_foot_z - min_clearance, min=0.0, max=max_clearance)
+    norm_clearance = excess_clearance / ref_clearance
+    clearance_score = norm_clearance + quad_scale * torch.square(norm_clearance)
 
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
@@ -8505,7 +8529,7 @@ def vertical_jump_feet_clearance(
 
     return (
         both_in_air
-        * (min_foot_z / ref_clearance)
+        * clearance_score
         * upright_gate
         * above_crouch_gate
         * anchor_gate

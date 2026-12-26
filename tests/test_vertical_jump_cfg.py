@@ -91,10 +91,12 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
 
     # Regression guard: minimal standing annuity (0.90/step) + full takeoff rewards from step 0.
     assert r["upright"].weight + r["pose"].weight + r["head_pose_tracking"].weight <= 1.0
-    assert r["air_time"].weight >= 12.0
-    assert r["jump_height"].weight >= 15.0
+    assert r["air_time"].weight >= 10.0
+    assert r["jump_height"].weight >= 18.0
+    assert r["jump_height"].weight > r["air_time"].weight
     assert r["base_lin_vel_z"].weight >= 3.0
     assert r["base_lin_vel_z"].params["min_height"] >= 0.112  # Blocks grounded knee-bobbing
+    assert r["action_rate_l2"].weight >= -0.01  # Keeps deep crouch affordable from step 0
 
     # Posture & anchor gates start OFF (0.0) in Stage 1 so early exploration is untaxed.
     for term_name in ("air_time", "jump_height", "feet_clearance", "base_lin_vel_z"):
@@ -158,14 +160,28 @@ def test_vertical_jump_five_stage_curriculum_alignment():
 
     assert 0 < STAGE_2_ITER < STAGE_3_ITER < STAGE_4_ITER < STAGE_5_ITER
 
-    # Height & clearance ramp in Stages 3-5
+    # Height & clearance ramp in Stages 1-5 with rising tiptoe-cutoff thresholds
     jh_stages = c["jump_height_weight"].params["weight_stages"]
-    assert jh_stages[0]["weight"] == r["jump_height"].weight == 15.0
+    assert jh_stages[0]["weight"] == r["jump_height"].weight == 18.0
+    assert jh_stages[-1]["weight"] == 36.0
     assert jh_stages[-1]["weight"] > jh_stages[1]["weight"] > jh_stages[0]["weight"]
+
+    ml_stages = c["jump_height_min_lift"].params["stages"]
+    assert ml_stages[0] == {"step": 0, "value": 0.0}
+    assert ml_stages[-1] == {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.020}
+
+    fb_stages = c["air_time_flat_bonus"].params["stages"]
+    assert fb_stages[0] == {"step": 0, "value": 0.25}
+    assert fb_stages[1] == {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.0}
 
     fc_stages = c["feet_clearance_weight"].params["weight_stages"]
     assert fc_stages[0]["weight"] == r["feet_clearance"].weight == 0.0
+    assert fc_stages[-1]["weight"] == 14.0
     assert fc_stages[-1]["weight"] > fc_stages[1]["weight"] > 0.0
+
+    mc_stages = c["feet_clearance_min_clearance"].params["stages"]
+    assert mc_stages[0] == {"step": 0, "value": 0.0}
+    assert mc_stages[-1] == {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.020}
 
     # Posture gates activate in Stage 2 and tighten in Stage 4
     hb_stages = c["posture_head_back_std"].params["stages"]
@@ -173,17 +189,16 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert hb_stages[1] == {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.20}
     assert hb_stages[2] == {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.12}
 
-    # Anchor gates stay OFF until Stage 3, then tighten smoothly (25 -> 18 -> 14 cm)
-    # so 61D blind proprioceptive policies never hit a reward cliff / suicide-reset hack.
+    # Anchor gates stay OFF until Stage 3, then tighten smoothly (25 -> 20 -> 18 cm)
+    # so 61D blind proprioceptive policies never hit a Stage-5 reward cliff / fall resurgence.
     xy_stages = c["anchor_xy_std"].params["stages"]
     assert xy_stages[0] == {"step": 0, "value": 0.0}
     assert xy_stages[1] == {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.25}
-    assert xy_stages[-1]["value"] == 0.14
-    assert xy_stages[1]["value"] > xy_stages[2]["value"] > xy_stages[3]["value"] >= 0.12
+    assert xy_stages[-1]["value"] == 0.18
+    assert xy_stages[1]["value"] > xy_stages[2]["value"] > xy_stages[3]["value"] >= 0.15
 
     # All cost curricula stay <= 0 throughout and intensify after discovery;
-    # xy_pos_drift stays moderate (>= -3.0) while base_xy_vel_penalty & termination_penalty
-    # drive clean in-place vertical push-off without suicide resets.
+    # action_rate_l2 stays light (>= -0.02) so explosive deep-crouch leaps remain profitable.
     for cur_name, rew_name in (
         ("single_foot_air_weight", "single_foot_air"),
         ("head_backtilt_weight", "head_backtilt"),
@@ -201,16 +216,24 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         assert all(s["weight"] <= 0.0 for s in ws), cur_name
         assert ws[-1]["weight"] < ws[0]["weight"], cur_name
     assert c["xy_pos_drift_weight"].params["weight_stages"][-1]["weight"] >= -3.0
-    assert c["base_xy_vel_weight"].params["weight_stages"][-1]["weight"] == -8.0
+    assert c["base_xy_vel_weight"].params["weight_stages"][-1]["weight"] == -6.5
+    assert c["action_rate_weight"].params["weight_stages"][-1]["weight"] == -0.015
+    assert c["landing_impact_weight"].params["weight_stages"][-1]["weight"] == -0.15
     assert c["termination_penalty_weight"].params["weight_stages"][-1]["weight"] == -160.0
 
     # Play mode evaluates directly at Stage 5 final targets and spawns cleanly at origin
     play_cfg = make_microduck_vertical_jump_env_cfg(play=True)
+    assert play_cfg.rewards["air_time"].params["flat_bonus"] == 0.0
+    assert play_cfg.rewards["air_time"].params["threshold_min"] == 0.12
     assert play_cfg.rewards["jump_height"].weight == jh_stages[-1]["weight"]
+    assert play_cfg.rewards["jump_height"].params["min_lift"] == 0.020
     assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
-    assert play_cfg.rewards["base_xy_vel_penalty"].weight == -8.0
+    assert play_cfg.rewards["feet_clearance"].params["min_clearance"] == 0.020
+    assert play_cfg.rewards["base_xy_vel_penalty"].weight == -6.5
+    assert play_cfg.rewards["action_rate_l2"].weight == -0.015
+    assert play_cfg.rewards["landing_impact"].weight == -0.15
     assert play_cfg.rewards["termination_penalty"].weight == -160.0
-    assert play_cfg.rewards["air_time"].params["xy_std"] == 0.14
+    assert play_cfg.rewards["air_time"].params["xy_std"] == 0.18
     assert play_cfg.rewards["air_time"].params["head_back_std"] == 0.12
     assert play_cfg.rewards["air_time"].params["foot_tilt_std"] == 0.30
     assert play_cfg.events["reset_base"].params["pose_range"]["x"] == (0.0, 0.0)
@@ -478,33 +501,78 @@ def test_mdp_anchored_jump_rewards_and_feet_clearance():
     foot_cfg = SimpleNamespace(name="robot", site_ids=[0, 1])
 
     at = microduck_mdp.vertical_jump_anchored_air_time(
-        env, sensor_name="feet_ground_contact", xy_std=0.03, yaw_std=0.18
+        env,
+        sensor_name="feet_ground_contact",
+        threshold_min=0.0,
+        flat_bonus=0.0,
+        ref_air=0.10,
+        quad_scale=1.5,
+        xy_std=0.03,
+        yaw_std=0.18,
     )
     assert at[0].item() == 0.0
-    assert torch.isclose(at[1], torch.tensor(1.5), atol=1e-5)
+    assert torch.isclose(at[1], torch.tensor(2.5), atol=1e-5)  # 1.0 + 1.5 * 1.0^2
     assert at[2].item() == 0.0
     assert at[3].item() < 0.05  # Heavily suppressed by 3 cm anchor gate
 
     jh = microduck_mdp.vertical_jump_anchored_height(
-        env, sensor_name="feet_ground_contact", stand_height=STAND_Z, ref_lift=0.03, xy_std=0.03
+        env,
+        sensor_name="feet_ground_contact",
+        stand_height=STAND_Z,
+        min_lift=0.0,
+        ref_lift=0.03,
+        quad_scale=1.5,
+        xy_std=0.03,
     )
     assert jh[0].item() == 0.0
-    assert torch.isclose(jh[1], torch.tensor(1.0), atol=1e-5)
+    assert torch.isclose(jh[1], torch.tensor(2.5), atol=1e-5)  # 1.0 + 1.5 * 1.0^2
     assert jh[2].item() == 0.0
-    assert torch.isclose(jh[3], torch.tensor(math.exp(-4.0)), atol=1e-5)
+    assert torch.isclose(jh[3], torch.tensor(2.5 * math.exp(-4.0)), atol=1e-5)
 
     fc = microduck_mdp.vertical_jump_feet_clearance(
         env,
         sensor_name="feet_ground_contact",
         min_com_z=0.105,
+        min_clearance=0.0,
         ref_clearance=0.04,
+        quad_scale=1.5,
         xy_std=0.03,
         asset_cfg=foot_cfg,
     )
     assert fc[0].item() == 0.0
-    assert torch.isclose(fc[1], torch.tensor(1.0), atol=1e-5)
+    assert torch.isclose(fc[1], torch.tensor(2.5), atol=1e-5)
     assert fc[2].item() == 0.0
-    assert torch.isclose(fc[3], torch.tensor(math.exp(-4.0)), atol=1e-5)
+    assert torch.isclose(fc[3], torch.tensor(2.5 * math.exp(-4.0)), atol=1e-5)
+
+    # Tiptoe-vibration regression guard: Stage-3+ cutoffs give strictly 0 to 1.1 cm / 0.06 s
+    # micro-hops while still logging raw height & paying superlinear rewards on deep leaps.
+    tiptoe_env = _make_mock_vjump_env(
+        air_times=[(0.06, 0.06), (0.20, 0.20)],
+        com_xyz=[(0.0, 0.0, STAND_Z + 0.011), (0.0, 0.0, STAND_Z + 0.050)],
+        foot_z=[(0.012, 0.012), (0.060, 0.060)],
+        ep_step=25,
+    )
+    at_s3 = microduck_mdp.vertical_jump_anchored_air_time(
+        tiptoe_env, sensor_name="feet_ground_contact", threshold_min=0.07, flat_bonus=0.0, xy_std=0.25
+    )
+    jh_s3 = microduck_mdp.vertical_jump_anchored_height(
+        tiptoe_env, sensor_name="feet_ground_contact", stand_height=STAND_Z, min_lift=0.012, xy_std=0.25
+    )
+    fc_s3 = microduck_mdp.vertical_jump_feet_clearance(
+        tiptoe_env,
+        sensor_name="feet_ground_contact",
+        min_clearance=0.012,
+        xy_std=0.25,
+        asset_cfg=foot_cfg,
+    )
+    assert at_s3[0].item() == 0.0 and at_s3[1].item() > 5.0
+    assert jh_s3[0].item() == 0.0 and jh_s3[1].item() > 3.5
+    assert fc_s3[0].item() == 0.0 and fc_s3[1].item() > 5.0
+    # Raw metrics stay un-thresholded for apples-to-apples W&B run comparisons.
+    assert torch.isclose(tiptoe_env.extras["log"]["Metrics/jump_lift_max"], torch.tensor(0.050), atol=1e-5)
+    assert torch.isclose(
+        tiptoe_env.extras["log"]["Metrics/vjump_foot_clearance_max"], torch.tensor(0.060), atol=1e-5
+    )
 
 
 def test_mdp_bounce_target_and_landing_impact_and_multi_curriculum():
@@ -609,6 +677,6 @@ def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
     jh = microduck_mdp.vertical_jump_anchored_height(
         env, sensor_name="feet_ground_contact", stand_height=STAND_Z, ref_lift=0.03
     )
-    assert torch.isclose(jh[0], torch.tensor(1.0), atol=1e-5)  # 100% reward preserved!
-    assert jh[1].item() < 0.01  # Head back-arch crushes jump height reward
-    assert jh[2].item() < 0.01  # Backward leg fold crushes jump height reward
+    assert torch.isclose(jh[0], torch.tensor(2.5), atol=1e-5)  # 100% superlinear reward preserved!
+    assert jh[1].item() < 0.02  # Head back-arch crushes jump height reward
+    assert jh[2].item() < 0.02  # Backward leg fold crushes jump height reward
