@@ -28,8 +28,7 @@ from mjlab_microduck.tasks.microduck_vertical_jump_env_cfg import (
     STAGE_2_ITER,
     STAGE_3_ITER,
     STAGE_4_ITER,
-    STAGE_5A_ITER,
-    STAGE_5B_ITER,
+    STAGE_5_ITER,
     STAND_Z,
     MicroduckVerticalJumpRlCfg,
     make_microduck_vertical_jump_env_cfg,
@@ -78,8 +77,9 @@ def test_vertical_jump_bam_nan_guards_and_anchor_event_order():
     assert cfg.terminations["out_of_jump_bounds"].params["max_xy_drift"] == MAX_XY_DRIFT_M
 
 
-def test_vertical_jump_reward_signs_and_strict_head_foot_config():
-    """Positive task rewards >= 0; every cost term <= 0; standing annuity stays small so jumping wins."""
+def test_vertical_jump_reward_signs_and_discover_first_stage1():
+    """Stage 1 must match Jump's proven takeoff discovery: full air_time/jump_height/takeoff_vel,
+    no floor-bounce trap, minimal standing annuity (<= 1.0), and zero initial posture/anchor taxes."""
     cfg = make_microduck_vertical_jump_env_cfg()
     r = cfg.rewards
     assert STAND_Z == 0.115
@@ -87,16 +87,23 @@ def test_vertical_jump_reward_signs_and_strict_head_foot_config():
     assert HEAD_POSE_STD[0] > HEAD_POSE_STD[2]
     assert HEAD_POSE_STD[1] > HEAD_POSE_STD[3]
     assert r["head_pose_tracking"].params["std"] == HEAD_POSE_STD
-    # Regression guard: keep standing annuity small (~1.10/step) so standing still cannot beat jumping.
-    assert r["upright"].weight + r["pose"].weight + r["head_pose_tracking"].weight <= 1.25
-    assert r["head_backtilt"].func is microduck_mdp.vertical_jump_head_backtilt_cost
-    assert r["head_backtilt"].weight < 0.0
-    assert r["foot_tilt"].func is microduck_mdp.vertical_jump_foot_tilt_cost
-    assert r["foot_tilt"].weight < 0.0
-    assert r["head_lateral_vel"].func is microduck_mdp.head_lateral_vel_l2
-    assert r["head_lateral_vel"].weight < 0.0
+    assert "bounce_target" not in r
 
-    assert r["bounce_target"].func is microduck_mdp.vertical_jump_bounce_target
+    # Regression guard: minimal standing annuity (0.90/step) + full takeoff rewards from step 0.
+    assert r["upright"].weight + r["pose"].weight + r["head_pose_tracking"].weight <= 1.0
+    assert r["air_time"].weight >= 12.0
+    assert r["jump_height"].weight >= 15.0
+    assert r["base_lin_vel_z"].weight >= 3.0
+    assert r["base_lin_vel_z"].params["min_height"] >= 0.112  # Blocks grounded knee-bobbing
+
+    # Posture & anchor gates start OFF (0.0) in Stage 1 so early exploration is untaxed.
+    for term_name in ("air_time", "jump_height", "feet_clearance", "base_lin_vel_z"):
+        assert r[term_name].params["xy_std"] == 0.0, term_name
+        assert r[term_name].params["yaw_std"] == 0.0, term_name
+        assert r[term_name].params["head_back_std"] == 0.0, term_name
+    for term_name in ("air_time", "jump_height", "feet_clearance"):
+        assert r[term_name].params["foot_tilt_std"] == 0.0, term_name
+
     assert r["air_time"].func is microduck_mdp.vertical_jump_anchored_air_time
     assert r["jump_height"].func is microduck_mdp.vertical_jump_anchored_height
     assert r["feet_clearance"].func is microduck_mdp.vertical_jump_feet_clearance
@@ -104,27 +111,26 @@ def test_vertical_jump_reward_signs_and_strict_head_foot_config():
     assert r["xy_pos_drift"].func is microduck_mdp.vertical_jump_xy_pos_drift_cost
     assert r["yaw_drift"].func is microduck_mdp.vertical_jump_yaw_drift_cost
     assert r["landing_impact"].func is microduck_mdp.vertical_jump_landing_impact_cost
+    assert r["head_backtilt"].func is microduck_mdp.vertical_jump_head_backtilt_cost
+    assert r["foot_tilt"].func is microduck_mdp.vertical_jump_foot_tilt_cost
+    assert r["head_lateral_vel"].func is microduck_mdp.head_lateral_vel_l2
 
     for pos_name in (
-        "bounce_target",
         "air_time",
+        "jump_height",
         "base_lin_vel_z",
         "upright",
         "pose",
         "head_pose_tracking",
     ):
         assert r[pos_name].weight > 0.0, pos_name
-    for staged_pos_name in ("jump_height", "feet_clearance"):
-        assert r[staged_pos_name].weight == 0.0, staged_pos_name
+    assert r["feet_clearance"].weight == 0.0
 
     for cost_name in (
         "single_foot_air",
         "xy_pos_drift",
         "yaw_drift",
         "base_xy_vel_penalty",
-        "head_backtilt",
-        "foot_tilt",
-        "head_lateral_vel",
         "termination_penalty",
         "action_rate_l2",
         "body_ang_vel",
@@ -134,7 +140,13 @@ def test_vertical_jump_reward_signs_and_strict_head_foot_config():
         "dof_pos_limits",
     ):
         assert r[cost_name].weight < 0.0, cost_name
-    assert r["landing_impact"].weight == 0.0
+    for post_discovery_cost in (
+        "head_backtilt",
+        "foot_tilt",
+        "head_lateral_vel",
+        "landing_impact",
+    ):
+        assert r[post_discovery_cost].weight == 0.0, post_discovery_cost
     assert r["foot_slip"].params["command_threshold"] < 0.0
 
 
@@ -144,36 +156,36 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     c = cfg.curriculum
     r = cfg.rewards
 
-    assert 0 < STAGE_2_ITER < STAGE_3_ITER < STAGE_4_ITER < STAGE_5A_ITER < STAGE_5B_ITER
-
-    # Bounce amplitude: 0 (Stage 1) -> 18mm (Stage 2) -> 32mm (Stage 3), annealed to w=0 at Stage 4
-    amp_stages = c["bounce_amplitude"].params["stages"]
-    assert amp_stages[0] == {"step": 0, "value": 0.0}
-    assert amp_stages[1]["step"] == STAGE_2_ITER * NUM_STEPS_PER_ENV
-    assert amp_stages[2]["step"] == STAGE_3_ITER * NUM_STEPS_PER_ENV
-    assert amp_stages[0]["value"] < amp_stages[1]["value"] < amp_stages[2]["value"]
-
-    bw_stages = c["bounce_weight"].params["weight_stages"]
-    assert bw_stages[0]["weight"] == r["bounce_target"].weight
-    assert bw_stages[-1] == {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "weight": 0.0}
+    assert 0 < STAGE_2_ITER < STAGE_3_ITER < STAGE_4_ITER < STAGE_5_ITER
 
     # Height & clearance ramp in Stages 3-5
     jh_stages = c["jump_height_weight"].params["weight_stages"]
-    assert jh_stages[0]["weight"] == r["jump_height"].weight == 0.0
-    assert jh_stages[-1]["weight"] > jh_stages[1]["weight"] > 0.0
+    assert jh_stages[0]["weight"] == r["jump_height"].weight == 15.0
+    assert jh_stages[-1]["weight"] > jh_stages[1]["weight"] > jh_stages[0]["weight"]
 
     fc_stages = c["feet_clearance_weight"].params["weight_stages"]
     assert fc_stages[0]["weight"] == r["feet_clearance"].weight == 0.0
     assert fc_stages[-1]["weight"] > fc_stages[1]["weight"] > 0.0
 
-    # Anchor gates tighten monotonically down to 3 cm / 0.18 rad
-    xy_stages = c["anchor_xy_std"].params["stages"]
-    assert xy_stages[0]["value"] == 0.080
-    assert xy_stages[-1]["value"] == 0.030
-    assert xy_stages[0]["value"] > xy_stages[1]["value"] > xy_stages[2]["value"]
+    # Posture gates activate in Stage 2 and tighten in Stage 4
+    hb_stages = c["posture_head_back_std"].params["stages"]
+    assert hb_stages[0] == {"step": 0, "value": 0.0}
+    assert hb_stages[1] == {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.20}
+    assert hb_stages[2] == {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.12}
 
-    # Additive XY/yaw drift and action_rate/landing_impact stay <= 0 throughout
+    # Anchor gates stay OFF until Stage 3, then tighten down to 3.0 cm
+    xy_stages = c["anchor_xy_std"].params["stages"]
+    assert xy_stages[0] == {"step": 0, "value": 0.0}
+    assert xy_stages[1]["step"] == STAGE_3_ITER * NUM_STEPS_PER_ENV
+    assert xy_stages[-1]["value"] == 0.030
+    assert xy_stages[1]["value"] > xy_stages[2]["value"] > xy_stages[3]["value"]
+
+    # All cost curricula stay <= 0 throughout and intensify after discovery
     for cur_name, rew_name in (
+        ("single_foot_air_weight", "single_foot_air"),
+        ("head_backtilt_weight", "head_backtilt"),
+        ("foot_tilt_weight", "foot_tilt"),
+        ("head_lateral_vel_weight", "head_lateral_vel"),
         ("xy_pos_drift_weight", "xy_pos_drift"),
         ("yaw_drift_weight", "yaw_drift"),
         ("landing_impact_weight", "landing_impact"),
@@ -186,10 +198,11 @@ def test_vertical_jump_five_stage_curriculum_alignment():
 
     # Play mode evaluates directly at Stage 5 final targets and spawns cleanly at origin
     play_cfg = make_microduck_vertical_jump_env_cfg(play=True)
-    assert play_cfg.rewards["bounce_target"].weight == 0.0
     assert play_cfg.rewards["jump_height"].weight == jh_stages[-1]["weight"]
     assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
     assert play_cfg.rewards["air_time"].params["xy_std"] == 0.030
+    assert play_cfg.rewards["air_time"].params["head_back_std"] == 0.12
+    assert play_cfg.rewards["air_time"].params["foot_tilt_std"] == 0.30
     assert play_cfg.events["reset_base"].params["pose_range"]["x"] == (0.0, 0.0)
     assert play_cfg.events["reset_base"].params["pose_range"]["y"] == (0.0, 0.0)
     assert play_cfg.events["reset_base"].params["pose_range"]["yaw"] == (0.0, 0.0)
@@ -514,7 +527,7 @@ def test_mdp_bounce_target_and_landing_impact_and_multi_curriculum():
     terms = {n: SimpleNamespace(params={"xy_std": 0.08}) for n in ("air_time", "jump_height")}
     cur_env = SimpleNamespace(
         device="cpu",
-        common_step_counter=STAGE_5A_ITER * NUM_STEPS_PER_ENV,
+        common_step_counter=STAGE_5_ITER * NUM_STEPS_PER_ENV,
         reward_manager=SimpleNamespace(get_term_cfg=lambda name: terms[name]),
     )
     out = microduck_mdp.vertical_jump_multi_param_curriculum(
@@ -523,9 +536,10 @@ def test_mdp_bounce_target_and_landing_impact_and_multi_curriculum():
         reward_names=("air_time", "jump_height"),
         param_name="xy_std",
         stages=[
-            {"step": 0, "value": 0.080},
-            {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.045},
-            {"step": STAGE_5A_ITER * NUM_STEPS_PER_ENV, "value": 0.030},
+            {"step": 0, "value": 0.0},
+            {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.060},
+            {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.035},
+            {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.030},
         ],
     )
     assert terms["air_time"].params["xy_std"] == 0.030

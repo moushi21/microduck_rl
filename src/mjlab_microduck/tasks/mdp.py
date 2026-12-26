@@ -8370,9 +8370,11 @@ def vertical_jump_anchored_air_time(
     min_com_z: float = 0.100,
     xy_std: float = 0.08,
     yaw_std: float = 0.40,
+    head_back_std: float = 0.12,
+    foot_tilt_std: float = 0.30,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Simultaneous two-foot flight duration reward multiplied by upright + XY/yaw anchor gates."""
+    """Simultaneous two-foot flight duration reward multiplied by upright + anchor + posture gates."""
     from mjlab.sensor import ContactSensor
 
     sensor: ContactSensor = env.scene[sensor_name]
@@ -8390,7 +8392,9 @@ def vertical_jump_anchored_air_time(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
-    posture_gate = _vjump_posture_gate(env, asset)
+    posture_gate = _vjump_posture_gate(
+        env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
+    )
 
     clamped_air = torch.clamp(min_air_time, min=0.0, max=threshold_max)
     air_score = both_in_air * (0.5 + clamped_air / 0.10)
@@ -8420,9 +8424,11 @@ def vertical_jump_anchored_height(
     max_lift: float = 0.12,
     xy_std: float = 0.08,
     yaw_std: float = 0.40,
+    head_back_std: float = 0.12,
+    foot_tilt_std: float = 0.30,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Airborne trunk height lift above ``stand_height`` gated by both-feet-air + upright + anchor."""
+    """Airborne trunk height lift above ``stand_height`` gated by both-feet-air + upright + anchor + posture."""
     from mjlab.sensor import ContactSensor
 
     sensor: ContactSensor = env.scene[sensor_name]
@@ -8438,7 +8444,9 @@ def vertical_jump_anchored_height(
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
-    posture_gate = _vjump_posture_gate(env, asset)
+    posture_gate = _vjump_posture_gate(
+        env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
+    )
 
     lift_m = torch.clamp(com_z - stand_height, min=0.0, max=max_lift)
     settle_gate = (env.episode_length_buf > 10).float()
@@ -8456,13 +8464,15 @@ def vertical_jump_feet_clearance(
     max_clearance: float = 0.15,
     xy_std: float = 0.08,
     yaw_std: float = 0.40,
+    head_back_std: float = 0.12,
+    foot_tilt_std: float = 0.30,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Virtual jump-rope clearance: minimum ground clearance across BOTH foot sites while airborne.
 
     Measures ``min(z_left_foot, z_right_foot) - terrain_z`` strictly when BOTH feet are
     airborne AND the trunk stays above ``min_com_z`` (preventing floor-level knee-tuck hacks),
-    multiplied by upright and XY/yaw anchor gates. Encourages genuine takeoff + mid-air tuck.
+    multiplied by upright, anchor, and posture gates.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8484,7 +8494,9 @@ def vertical_jump_feet_clearance(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
-    posture_gate = _vjump_posture_gate(env, asset)
+    posture_gate = _vjump_posture_gate(
+        env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
+    )
     settle_gate = (env.episode_length_buf > 10).float()
 
     gated_clearance = min_foot_z * both_in_air * above_crouch_gate * settle_gate
@@ -8504,11 +8516,12 @@ def vertical_jump_feet_clearance(
 
 def vertical_jump_takeoff_velocity(
     env: ManagerBasedRlEnv,
-    min_height: float = 0.105,
+    min_height: float = 0.112,
     max_height: float = 0.22,
     max_vz: float = 1.5,
     xy_std: float = 0.08,
     yaw_std: float = 0.40,
+    head_back_std: float = 0.12,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Anchored upward velocity bootstrap strictly above ``min_height``."""
@@ -8521,7 +8534,9 @@ def vertical_jump_takeoff_velocity(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head arch only.
-    posture_gate = _vjump_posture_gate(env, asset, foot_tilt_std=0.0)
+    posture_gate = _vjump_posture_gate(
+        env, asset, head_back_std=head_back_std, foot_tilt_std=0.0
+    )
 
     in_band = ((com_z > min_height) & (com_z < max_height)).float()
     settle_gate = (env.episode_length_buf > 10).float()
