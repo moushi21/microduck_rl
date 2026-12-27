@@ -8110,6 +8110,8 @@ def record_vertical_jump_anchor(
 
     env._vjump_anchor_xy[env_ids] = torch.nan_to_num(xy, nan=0.0)
     env._vjump_anchor_yaw[env_ids] = _vjump_quat_to_yaw(quat)
+    if hasattr(env, "_vjump_vel_ema") and env._vjump_vel_ema.shape[0] == env.num_envs:
+        env._vjump_vel_ema[env_ids] = 0.0
 
 
 def _get_vjump_anchor(
@@ -8176,21 +8178,47 @@ def _vjump_resolve_site_ids(
     return None
 
 
+def _vjump_get_vel_xy_ema(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    tau_s: float = 0.35,
+) -> torch.Tensor:
+    """Return a short-window EMA of world horizontal velocity ``(vx, vy)`` updated once per step.
+
+    A 0.35 s EMA cancels out symmetric back-and-forth sagittal trunk recoil during a deep
+    countermovement crouch and vertical push-off (``-0.20 -> +0.20 m/s`` averages to ``~0``),
+    while preserving 100% of sustained horizontal drift (rabbit/kangaroo hopping).
+    """
+    v_xy = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, :2], nan=0.0)
+    if tau_s <= 0.0 or not hasattr(env, "common_step_counter"):
+        return v_xy
+    if not hasattr(env, "_vjump_vel_ema") or env._vjump_vel_ema.shape[0] != env.num_envs:
+        env._vjump_vel_ema = torch.zeros(env.num_envs, 2, device=env.device)
+        env._vjump_vel_ema_step = -1
+    cur_step = int(env.common_step_counter)
+    if env._vjump_vel_ema_step != cur_step:
+        step_dt = float(getattr(env, "step_dt", 0.02))
+        alpha = min(1.0, step_dt / tau_s)
+        env._vjump_vel_ema = (1.0 - alpha) * env._vjump_vel_ema + alpha * v_xy
+        env._vjump_vel_ema_step = cur_step
+    return env._vjump_vel_ema
+
+
 def _vjump_vel_gate(
     env: ManagerBasedRlEnv,
     asset: Entity,
     vel_std: float | None = 0.0,
+    vel_ema_tau: float = 0.35,
 ) -> torch.Tensor:
-    """100% observable horizontal-velocity gate ``exp(-(vx^2 + vy^2) / vel_std^2)``.
+    """100% observable horizontal-velocity gate ``exp(-||v_xy_ema||^2 / vel_std^2)``.
 
-    Unlike unobservable spawn-position gates, horizontal velocity is observable via
-    IMU/proprioception + critic ``base_lin_vel`` and stationary in time (zero POMDP
-    reset loophole), while suppressing forward rabbit/kangaroo hopping proportionally
-    to the jump reward magnitude.
+    Uses a 0.35 s EMA of ``(vx, vy)`` so deep vertical countermovement crouch recoil
+    cancels cleanly to ~0 (zero tax on deep jumps) while sustained horizontal rabbit
+    hopping is crushed proportionally to the jump reward magnitude.
     """
     if vel_std is None or vel_std <= 0.0:
         return torch.ones(env.num_envs, device=env.device)
-    v_xy = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, :2], nan=0.0)
+    v_xy = _vjump_get_vel_xy_ema(env, asset, tau_s=vel_ema_tau)
     v_sq = torch.sum(torch.square(v_xy), dim=1)
     return torch.exp(-v_sq / (vel_std * vel_std))
 
@@ -8199,9 +8227,9 @@ def _vjump_head_back_tilt(
     env: ManagerBasedRlEnv,
     asset: Entity,
     head_site_name: str = "head_imu",
-    max_back_deg: float = 10.0,
-    max_fwd_deg: float = 35.0,
-    max_neck_rad: float = 0.55,
+    max_back_deg: float = 8.0,
+    max_fwd_deg: float = 18.0,
+    max_neck_rad: float = 0.30,
 ) -> torch.Tensor:
     """Compute signed head-pitch excursion outside the clean ``[-max_back_deg, +max_fwd_deg]`` window.
 
@@ -8209,12 +8237,11 @@ def _vjump_head_back_tilt(
     and local -Z points forward along the beak (``R[2,2] = 0`` at HOME), so
     ``pitch = atan2(R[2,2], R[2,0])`` measures exact signed forward-bow pitch across
     the entire ``[-180°, +180°]`` circle:
-      - ``0° .. +35°`` (natural inertial forward nod): strictly ``0.0`` (never taxes takeoff).
-      - ``< -10°`` (backward arching, e.g. -90°): penalized linearly in radians.
-      - ``> +35°`` (excessive forward pike-fold / face-to-feet tuck, e.g. +90°..+130°):
-        penalized linearly in radians with no >90° sine wrap-around loophole.
-      - ``|dq_neck_pitch| > 0.55 rad`` (~31.5°): adds excess neck-crane extension error
-        so the neck cannot be stuck out 90° horizontally while counter-tilting the head.
+      - ``-8° .. +18°`` (gentle shock-absorption nod): strictly ``0.0`` (never taxes takeoff).
+      - ``< -8°`` (backward arching, e.g. -90°): penalized linearly in radians.
+      - ``> +18°`` (excessive forward bobbing / face-to-feet tuck): penalized linearly
+        in radians with no >90° sine wrap-around loophole.
+      - ``|dq_neck_pitch| > 0.30 rad`` (~17.2°): adds excess neck swing error.
     """
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_head_site_ids", (head_site_name,))
     if site_ids is None:
@@ -8229,7 +8256,7 @@ def _vjump_head_back_tilt(
     fwd_err = torch.clamp(pitch_rad - math.radians(max_fwd_deg), min=0.0)
     err = back_err + fwd_err
 
-    # Also guard extreme neck_pitch crane extension (>31.5 deg from default) when joint
+    # Also guard excessive neck_pitch excursion (>17.2 deg from default) when joint
     # data is available on the entity (skipped cleanly on lightweight site-only mocks).
     if hasattr(asset, "find_joints") and hasattr(asset.data, "joint_pos"):
         neck_id = getattr(env, "_vjump_neck_pitch_jid", None)
@@ -8244,6 +8271,32 @@ def _vjump_head_back_tilt(
             err = err + neck_err
 
     return torch.clamp(err, min=0.0, max=3.5)
+
+
+def vertical_jump_head_pitch_vel_cost(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0; pair with negative weight) damping sagittal neck_pitch & head_pitch velocity.
+
+    Acts like a hydraulic damper on head bobbing/whipping without locking the neck rigid,
+    introduced progressively across Stages 2-5 (0.0 -> -0.02 -> -0.05 -> -0.08).
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    jids = getattr(env, "_vjump_head_pitch_jids", None)
+    if jids is None:
+        if hasattr(asset, "find_joints"):
+            found, _ = asset.find_joints(r"^(neck_pitch|head_pitch)$")
+            jids = [int(i) for i in found]
+        else:
+            jids = []
+        setattr(env, "_vjump_head_pitch_jids", jids)
+    if not jids or not hasattr(asset.data, "joint_vel"):
+        return torch.zeros(env.num_envs, device=env.device)
+    dq = torch.nan_to_num(asset.data.joint_vel[:, jids], nan=0.0)
+    vel_sq = torch.clamp(torch.sum(torch.square(dq), dim=1), max=100.0)
+    env.extras["log"]["Metrics/vjump_head_pitch_vel"] = torch.mean(torch.sqrt(vel_sq + 1e-8))
+    return vel_sq
 
 
 def _vjump_foot_tilt_err(
@@ -8487,11 +8540,13 @@ def vertical_jump_anchored_air_time(
     v_xy_norm = torch.norm(
         torch.nan_to_num(asset.data.root_link_lin_vel_w[:, :2], nan=0.0), dim=1
     )
+    v_xy_ema_norm = torch.norm(_vjump_get_vel_xy_ema(env, asset), dim=1)
     env.extras["log"]["Metrics/vjump_xy_drift_m"] = torch.mean(d_xy)
     env.extras["log"]["Metrics/vjump_yaw_drift_deg"] = torch.mean(torch.abs(d_yaw)) * (
         180.0 / math.pi
     )
     env.extras["log"]["Metrics/vjump_xy_speed_mps"] = torch.mean(v_xy_norm)
+    env.extras["log"]["Metrics/vjump_xy_speed_ema_mps"] = torch.mean(v_xy_ema_norm)
 
     return air_reward
 
