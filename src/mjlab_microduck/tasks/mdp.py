@@ -8421,6 +8421,18 @@ def vertical_jump_anchored_air_time(
     env.extras["log"]["Metrics/both_feet_in_air"] = torch.mean(in_air.float())
     env.extras["log"]["Metrics/vjump_air_time_max"] = torch.max(min_air_time * settle_gate)
 
+    # Always log true spawn-to-current XY/yaw drift as an evaluation metric even when
+    # blind-position anchor gates and drift penalties are disabled.
+    anchor_xy, anchor_yaw = _get_vjump_anchor(env, asset)
+    pos_xy = torch.nan_to_num(asset.data.root_link_pos_w[:, :2], nan=0.0)
+    d_xy = torch.norm(pos_xy - anchor_xy, dim=1)
+    yaw = _vjump_quat_to_yaw(asset.data.root_link_quat_w)
+    d_yaw = torch.atan2(torch.sin(yaw - anchor_yaw), torch.cos(yaw - anchor_yaw))
+    env.extras["log"]["Metrics/vjump_xy_drift_m"] = torch.mean(d_xy)
+    env.extras["log"]["Metrics/vjump_yaw_drift_deg"] = torch.mean(torch.abs(d_yaw)) * (
+        180.0 / math.pi
+    )
+
     return air_reward
 
 
