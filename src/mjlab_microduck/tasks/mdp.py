@@ -8176,25 +8176,74 @@ def _vjump_resolve_site_ids(
     return None
 
 
+def _vjump_vel_gate(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    vel_std: float | None = 0.0,
+) -> torch.Tensor:
+    """100% observable horizontal-velocity gate ``exp(-(vx^2 + vy^2) / vel_std^2)``.
+
+    Unlike unobservable spawn-position gates, horizontal velocity is observable via
+    IMU/proprioception + critic ``base_lin_vel`` and stationary in time (zero POMDP
+    reset loophole), while suppressing forward rabbit/kangaroo hopping proportionally
+    to the jump reward magnitude.
+    """
+    if vel_std is None or vel_std <= 0.0:
+        return torch.ones(env.num_envs, device=env.device)
+    v_xy = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, :2], nan=0.0)
+    v_sq = torch.sum(torch.square(v_xy), dim=1)
+    return torch.exp(-v_sq / (vel_std * vel_std))
+
+
 def _vjump_head_back_tilt(
     env: ManagerBasedRlEnv,
     asset: Entity,
     head_site_name: str = "head_imu",
+    max_back_deg: float = 10.0,
+    max_fwd_deg: float = 35.0,
+    max_neck_rad: float = 0.55,
 ) -> torch.Tensor:
-    """Compute backward head arching (> ~8.5° nose-up) from ``head_imu`` world quaternion.
+    """Compute signed head-pitch excursion outside the clean ``[-max_back_deg, +max_fwd_deg]`` window.
 
-    Only penalizes BACKWARD arching (beak pitched upward above horizontal: -R[2,2] > 0.15).
-    Natural forward nodding caused by the 280 g (38% mass) head's inertia during vigorous
-    crouch and vertical takeoff (-R[2,2] < 0) returns strictly 0.0 so takeoff is never taxed.
+    Verified on ``robot_walk.xml``: ``head_imu`` local X points UP (``R[2,0] = +1``)
+    and local -Z points forward along the beak (``R[2,2] = 0`` at HOME), so
+    ``pitch = atan2(R[2,2], R[2,0])`` measures exact signed forward-bow pitch across
+    the entire ``[-180°, +180°]`` circle:
+      - ``0° .. +35°`` (natural inertial forward nod): strictly ``0.0`` (never taxes takeoff).
+      - ``< -10°`` (backward arching, e.g. -90°): penalized linearly in radians.
+      - ``> +35°`` (excessive forward pike-fold / face-to-feet tuck, e.g. +90°..+130°):
+        penalized linearly in radians with no >90° sine wrap-around loophole.
+      - ``|dq_neck_pitch| > 0.55 rad`` (~31.5°): adds excess neck-crane extension error
+        so the neck cannot be stuck out 90° horizontally while counter-tilting the head.
     """
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_head_site_ids", (head_site_name,))
     if site_ids is None:
         return torch.zeros(env.num_envs, device=env.device)
     q = torch.nan_to_num(asset.data.site_quat_w[:, site_ids[0], :], nan=0.0)
-    x, y = q[:, 1], q[:, 2]
-    # Local Z axis world-Z component (-Z is beak forward, so -z_axis_z > 0 = nose pitched UP / back-arched)
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    x_axis_z = 2.0 * (x * z - w * y)
     z_axis_z = 1.0 - 2.0 * (x * x + y * y)
-    return torch.clamp(-z_axis_z - 0.15, min=0.0, max=1.0)
+    pitch_rad = torch.atan2(z_axis_z, x_axis_z)
+
+    back_err = torch.clamp(-pitch_rad - math.radians(max_back_deg), min=0.0)
+    fwd_err = torch.clamp(pitch_rad - math.radians(max_fwd_deg), min=0.0)
+    err = back_err + fwd_err
+
+    # Also guard extreme neck_pitch crane extension (>31.5 deg from default) when joint
+    # data is available on the entity (skipped cleanly on lightweight site-only mocks).
+    if hasattr(asset, "find_joints") and hasattr(asset.data, "joint_pos"):
+        neck_id = getattr(env, "_vjump_neck_pitch_jid", None)
+        if neck_id is None:
+            found, _ = asset.find_joints(r"^neck_pitch$")
+            neck_id = int(found[0]) if found else -1
+            setattr(env, "_vjump_neck_pitch_jid", neck_id)
+        if neck_id >= 0:
+            q_neck = torch.nan_to_num(asset.data.joint_pos[:, neck_id], nan=0.0)
+            q_def = torch.nan_to_num(asset.data.default_joint_pos[:, neck_id], nan=0.0)
+            neck_err = torch.clamp(torch.abs(q_neck - q_def) - max_neck_rad, min=0.0)
+            err = err + neck_err
+
+    return torch.clamp(err, min=0.0, max=3.5)
 
 
 def _vjump_foot_tilt_err(
@@ -8369,20 +8418,21 @@ def vertical_jump_anchored_air_time(
     threshold_max: float = 0.50,
     flat_bonus: float = 0.0,
     ref_air: float = 0.08,
-    quad_scale: float = 1.5,
+    quad_scale: float = 0.5,
     min_com_z: float = 0.100,
-    xy_std: float = 0.08,
-    yaw_std: float = 0.40,
-    head_back_std: float = 0.12,
-    foot_tilt_std: float = 0.30,
+    xy_std: float = 0.0,
+    yaw_std: float = 0.0,
+    vel_std: float = 0.0,
+    head_back_std: float = 0.15,
+    foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Simultaneous two-foot flight duration reward (thresholded + superlinear) with posture/anchor gates.
+    """Simultaneous two-foot flight duration reward (thresholded + superlinear) with posture/velocity gates.
 
     Only flight time exceeding ``threshold_min`` earns superlinear reward
     ``(excess / ref_air) + quad_scale * (excess / ref_air)^2`` (plus an optional
-    Stage-1 discovery ``flat_bonus`` annealed to 0 in Stage 2+), so high-frequency
-    tiptoe micro-vibrations earn near zero while genuine deep-crouch leaps dominate.
+    Stage-1 discovery ``flat_bonus`` annealed to 0 in Stage 2+), multiplied by an
+    observable horizontal-velocity gate ``exp(-v_xy^2 / vel_std^2)``.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8401,6 +8451,7 @@ def vertical_jump_anchored_air_time(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     posture_gate = _vjump_posture_gate(
         env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
     )
@@ -8411,7 +8462,13 @@ def vertical_jump_anchored_air_time(
 
     settle_gate = (env.episode_length_buf > 10).float()
     air_reward = (
-        air_score * upright_gate * above_crouch_gate * anchor_gate * posture_gate * settle_gate
+        air_score
+        * upright_gate
+        * above_crouch_gate
+        * anchor_gate
+        * vel_gate
+        * posture_gate
+        * settle_gate
     )
 
     in_air = min_air_time > 0
@@ -8421,17 +8478,20 @@ def vertical_jump_anchored_air_time(
     env.extras["log"]["Metrics/both_feet_in_air"] = torch.mean(in_air.float())
     env.extras["log"]["Metrics/vjump_air_time_max"] = torch.max(min_air_time * settle_gate)
 
-    # Always log true spawn-to-current XY/yaw drift as an evaluation metric even when
-    # blind-position anchor gates and drift penalties are disabled.
+    # Always log true spawn-to-current XY/yaw drift and horizontal speed for W&B evaluation.
     anchor_xy, anchor_yaw = _get_vjump_anchor(env, asset)
     pos_xy = torch.nan_to_num(asset.data.root_link_pos_w[:, :2], nan=0.0)
     d_xy = torch.norm(pos_xy - anchor_xy, dim=1)
     yaw = _vjump_quat_to_yaw(asset.data.root_link_quat_w)
     d_yaw = torch.atan2(torch.sin(yaw - anchor_yaw), torch.cos(yaw - anchor_yaw))
+    v_xy_norm = torch.norm(
+        torch.nan_to_num(asset.data.root_link_lin_vel_w[:, :2], nan=0.0), dim=1
+    )
     env.extras["log"]["Metrics/vjump_xy_drift_m"] = torch.mean(d_xy)
     env.extras["log"]["Metrics/vjump_yaw_drift_deg"] = torch.mean(torch.abs(d_yaw)) * (
         180.0 / math.pi
     )
+    env.extras["log"]["Metrics/vjump_xy_speed_mps"] = torch.mean(v_xy_norm)
 
     return air_reward
 
@@ -8443,17 +8503,18 @@ def vertical_jump_anchored_height(
     min_lift: float = 0.0,
     ref_lift: float = 0.03,
     max_lift: float = 0.12,
-    quad_scale: float = 1.5,
-    xy_std: float = 0.08,
-    yaw_std: float = 0.40,
-    head_back_std: float = 0.12,
-    foot_tilt_std: float = 0.30,
+    quad_scale: float = 0.5,
+    xy_std: float = 0.0,
+    yaw_std: float = 0.0,
+    vel_std: float = 0.0,
+    head_back_std: float = 0.15,
+    foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Airborne trunk height lift above ``stand_height + min_lift`` with superlinear scaling.
+    """Airborne trunk height lift above ``stand_height + min_lift`` with superlinear & velocity gating.
 
     Logs raw ``lift_m`` to ``Metrics/jump_lift_*`` for apples-to-apples run comparison,
-    while rewarding only lift exceeding ``min_lift`` (eliminating tiptoe elevation exploits).
+    while rewarding only lift exceeding ``min_lift`` multiplied by posture & velocity gates.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8470,6 +8531,7 @@ def vertical_jump_anchored_height(
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     posture_gate = _vjump_posture_gate(
         env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
     )
@@ -8483,7 +8545,15 @@ def vertical_jump_anchored_height(
     env.extras["log"]["Metrics/jump_lift_mean"] = torch.mean(lift_m * both_in_air * settle_gate)
     env.extras["log"]["Metrics/jump_lift_max"] = torch.max(lift_m * both_in_air * settle_gate)
 
-    return both_in_air * lift_score * upright_gate * anchor_gate * posture_gate * settle_gate
+    return (
+        both_in_air
+        * lift_score
+        * upright_gate
+        * anchor_gate
+        * vel_gate
+        * posture_gate
+        * settle_gate
+    )
 
 
 def vertical_jump_feet_clearance(
@@ -8493,19 +8563,19 @@ def vertical_jump_feet_clearance(
     min_clearance: float = 0.0,
     ref_clearance: float = 0.03,
     max_clearance: float = 0.15,
-    quad_scale: float = 1.5,
-    xy_std: float = 0.08,
-    yaw_std: float = 0.40,
-    head_back_std: float = 0.12,
-    foot_tilt_std: float = 0.30,
+    quad_scale: float = 0.5,
+    xy_std: float = 0.0,
+    yaw_std: float = 0.0,
+    vel_std: float = 0.0,
+    head_back_std: float = 0.15,
+    foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Virtual jump-rope clearance: thresholded superlinear minimum clearance across BOTH feet.
 
     Measures ``min(z_left_foot, z_right_foot) - terrain_z`` strictly when BOTH feet are
     airborne AND the trunk stays above ``min_com_z``. Logs raw ``min_foot_z`` to
-    ``Metrics/vjump_foot_clearance_*`` while rewarding only clearance exceeding
-    ``min_clearance`` (eliminating tiptoe heel-lift clearance farming).
+    ``Metrics/vjump_foot_clearance_*`` while gating by posture & horizontal velocity.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8530,6 +8600,7 @@ def vertical_jump_feet_clearance(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     posture_gate = _vjump_posture_gate(
         env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
     )
@@ -8545,6 +8616,7 @@ def vertical_jump_feet_clearance(
         * upright_gate
         * above_crouch_gate
         * anchor_gate
+        * vel_gate
         * posture_gate
         * settle_gate
     )
@@ -8555,12 +8627,13 @@ def vertical_jump_takeoff_velocity(
     min_height: float = 0.112,
     max_height: float = 0.22,
     max_vz: float = 1.5,
-    xy_std: float = 0.08,
-    yaw_std: float = 0.40,
-    head_back_std: float = 0.12,
+    xy_std: float = 0.0,
+    yaw_std: float = 0.0,
+    vel_std: float = 0.0,
+    head_back_std: float = 0.15,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Anchored upward velocity bootstrap strictly above ``min_height``."""
+    """Observable upward takeoff velocity bootstrap strictly above ``min_height``."""
     asset: Entity = env.scene[asset_cfg.name]
     com_z = torch.nan_to_num(
         asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
@@ -8569,7 +8642,8 @@ def vertical_jump_takeoff_velocity(
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
-    # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head arch only.
+    vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
+    # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head window only.
     posture_gate = _vjump_posture_gate(
         env, asset, head_back_std=head_back_std, foot_tilt_std=0.0
     )
@@ -8581,6 +8655,7 @@ def vertical_jump_takeoff_velocity(
         * in_band
         * upright_gate
         * anchor_gate
+        * vel_gate
         * posture_gate
         * settle_gate
     )
