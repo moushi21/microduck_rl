@@ -8223,6 +8223,135 @@ def _vjump_vel_gate(
     return torch.exp(-v_sq / (vel_std * vel_std))
 
 
+def _vjump_yaw_vel_gate(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    yaw_vel_std: float | None = 0.0,
+) -> torch.Tensor:
+    """100% observable instantaneous yaw-rate gate ``exp(-omega_z^2 / yaw_vel_std^2)``.
+
+    Unlike horizontal crouch recoil, pure bilateral vertical jumping has zero natural
+    yaw oscillation, so instantaneous ``omega_z`` crushes both continuous spinning and
+    back-and-forth rock-and-roll twisting with zero POMDP reset loophole.
+    """
+    if yaw_vel_std is None or yaw_vel_std <= 0.0:
+        return torch.ones(env.num_envs, device=env.device)
+    ang_vel = getattr(asset.data, "root_link_ang_vel_w", None)
+    if ang_vel is None:
+        return torch.ones(env.num_envs, device=env.device)
+    omega_z = torch.nan_to_num(ang_vel[:, 2], nan=0.0)
+    return torch.exp(-torch.square(omega_z) / (yaw_vel_std * yaw_vel_std))
+
+
+def vertical_jump_yaw_vel_cost(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0, capped at 25.0; pair with negative weight) penalizing yaw twist rate."""
+    asset: Entity = env.scene[asset_cfg.name]
+    ang_vel = getattr(asset.data, "root_link_ang_vel_w", None)
+    if ang_vel is None:
+        return torch.zeros(env.num_envs, device=env.device)
+    omega_z = torch.nan_to_num(ang_vel[:, 2], nan=0.0)
+    env.extras["log"]["Metrics/vjump_yaw_rate_rads"] = torch.mean(torch.abs(omega_z))
+    return torch.clamp(torch.square(omega_z), max=25.0)
+
+
+def vertical_jump_bilateral_leg_sync_cost(
+    env: ManagerBasedRlEnv,
+    foot_site_names: tuple[str, str] = ("left_foot", "right_foot"),
+    foot_z_scale: float = 100.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0, capped at 4.0; pair with negative weight) enforcing simultaneous two-foot motion.
+
+    Penalizes sagittal left/right joint asymmetry ``(dq_L + dq_R)^2`` across
+    ``(hip_pitch, knee, ankle)`` (Microduck's left and right leg frames use opposite
+    signs, so simultaneous symmetric crouch/kick satisfies ``dq_L + dq_R == 0``) plus
+    left-vs-right foot height mismatch ``foot_z_scale * (z_L - z_R)^2``.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    cost = torch.zeros(env.num_envs, device=env.device)
+
+    pair_ids = getattr(env, "_vjump_bilateral_jids", None)
+    if pair_ids is None:
+        left_ids: list[int] = []
+        right_ids: list[int] = []
+        if hasattr(asset, "find_joints"):
+            for suffix in ("hip_pitch", "knee", "ankle"):
+                lf, _ = asset.find_joints(rf"^left_{suffix}$")
+                rf, _ = asset.find_joints(rf"^right_{suffix}$")
+                if lf and rf:
+                    left_ids.append(int(lf[0]))
+                    right_ids.append(int(rf[0]))
+        pair_ids = (left_ids, right_ids)
+        setattr(env, "_vjump_bilateral_jids", pair_ids)
+
+    left_ids, right_ids = pair_ids
+    if left_ids and hasattr(asset.data, "joint_pos") and hasattr(asset.data, "default_joint_pos"):
+        q = torch.nan_to_num(asset.data.joint_pos, nan=0.0)
+        q_def = torch.nan_to_num(asset.data.default_joint_pos, nan=0.0)
+        dq_l = q[:, left_ids] - q_def[:, left_ids]
+        dq_r = q[:, right_ids] - q_def[:, right_ids]
+        asym = dq_l + dq_r
+        cost = cost + torch.sum(torch.square(asym), dim=1)
+        env.extras["log"]["Metrics/vjump_leg_asym_rad"] = torch.mean(torch.norm(asym, dim=1))
+
+    site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_foot_site_ids", foot_site_names)
+    if site_ids is None and hasattr(asset.data, "site_pos_w") and asset.data.site_pos_w.shape[1] >= 2:
+        # Lightweight mock fallback when site_quat_w is absent but site_pos_w has [left, right].
+        site_ids = [0, 1]
+    if site_ids is not None and hasattr(asset.data, "site_pos_w"):
+        foot_z = torch.nan_to_num(asset.data.site_pos_w[:, site_ids, 2], nan=0.0)
+        z_diff = foot_z[:, 0] - foot_z[:, 1]
+        cost = cost + foot_z_scale * torch.square(z_diff)
+        env.extras["log"]["Metrics/vjump_foot_z_diff_m"] = torch.mean(torch.abs(z_diff))
+
+    return torch.clamp(cost, max=4.0)
+
+
+def vertical_jump_off_axis_joint_cost(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0, capped at 4.0; pair with negative weight) locking off-axis yaw/roll joints.
+
+    Targets ``(left_hip_yaw, right_hip_yaw, left_hip_roll, right_hip_roll, head_yaw, head_roll)``
+    individually near their HOME angles — stopping hip V-splay/twisting and sideways head turning
+    while keeping sagittal ``neck_pitch``/``head_pitch`` compliance completely free.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    jids = getattr(env, "_vjump_off_axis_jids", None)
+    if jids is None:
+        jids = []
+        if hasattr(asset, "find_joints"):
+            for jname in (
+                "left_hip_yaw",
+                "right_hip_yaw",
+                "left_hip_roll",
+                "right_hip_roll",
+                "head_yaw",
+                "head_roll",
+            ):
+                found, _ = asset.find_joints(rf"^{jname}$")
+                if found:
+                    jids.append(int(found[0]))
+        setattr(env, "_vjump_off_axis_jids", jids)
+    if not jids or not hasattr(asset.data, "joint_pos") or not hasattr(asset.data, "default_joint_pos"):
+        return torch.zeros(env.num_envs, device=env.device)
+    q = torch.nan_to_num(asset.data.joint_pos[:, jids], nan=0.0)
+    q_def = torch.nan_to_num(asset.data.default_joint_pos[:, jids], nan=0.0)
+    dq = q - q_def
+    if len(jids) >= 6:
+        env.extras["log"]["Metrics/vjump_hip_yaw_deg"] = torch.mean(torch.abs(dq[:, :2])) * (
+            180.0 / math.pi
+        )
+        env.extras["log"]["Metrics/vjump_head_yaw_deg"] = torch.mean(torch.abs(dq[:, 4])) * (
+            180.0 / math.pi
+        )
+    return torch.clamp(torch.sum(torch.square(dq), dim=1), max=4.0)
+
+
 def _vjump_head_back_tilt(
     env: ManagerBasedRlEnv,
     asset: Entity,
@@ -8476,6 +8605,7 @@ def vertical_jump_anchored_air_time(
     xy_std: float = 0.0,
     yaw_std: float = 0.0,
     vel_std: float = 0.0,
+    yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
     foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -8484,8 +8614,8 @@ def vertical_jump_anchored_air_time(
 
     Only flight time exceeding ``threshold_min`` earns superlinear reward
     ``(excess / ref_air) + quad_scale * (excess / ref_air)^2`` (plus an optional
-    Stage-1 discovery ``flat_bonus`` annealed to 0 in Stage 2+), multiplied by an
-    observable horizontal-velocity gate ``exp(-v_xy^2 / vel_std^2)``.
+    Stage-1 discovery ``flat_bonus`` annealed to 0 in Stage 2+), multiplied by
+    observable horizontal-velocity and yaw-rate gates.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8505,6 +8635,7 @@ def vertical_jump_anchored_air_time(
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
+    yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     posture_gate = _vjump_posture_gate(
         env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
     )
@@ -8520,6 +8651,7 @@ def vertical_jump_anchored_air_time(
         * above_crouch_gate
         * anchor_gate
         * vel_gate
+        * yaw_vel_gate
         * posture_gate
         * settle_gate
     )
@@ -8562,6 +8694,7 @@ def vertical_jump_anchored_height(
     xy_std: float = 0.0,
     yaw_std: float = 0.0,
     vel_std: float = 0.0,
+    yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
     foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -8569,7 +8702,7 @@ def vertical_jump_anchored_height(
     """Airborne trunk height lift above ``stand_height + min_lift`` with superlinear & velocity gating.
 
     Logs raw ``lift_m`` to ``Metrics/jump_lift_*`` for apples-to-apples run comparison,
-    while rewarding only lift exceeding ``min_lift`` multiplied by posture & velocity gates.
+    while rewarding only lift exceeding ``min_lift`` multiplied by posture, XY-vel & yaw-vel gates.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8587,6 +8720,7 @@ def vertical_jump_anchored_height(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
+    yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     posture_gate = _vjump_posture_gate(
         env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
     )
@@ -8606,6 +8740,7 @@ def vertical_jump_anchored_height(
         * upright_gate
         * anchor_gate
         * vel_gate
+        * yaw_vel_gate
         * posture_gate
         * settle_gate
     )
@@ -8622,6 +8757,7 @@ def vertical_jump_feet_clearance(
     xy_std: float = 0.0,
     yaw_std: float = 0.0,
     vel_std: float = 0.0,
+    yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
     foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -8630,7 +8766,7 @@ def vertical_jump_feet_clearance(
 
     Measures ``min(z_left_foot, z_right_foot) - terrain_z`` strictly when BOTH feet are
     airborne AND the trunk stays above ``min_com_z``. Logs raw ``min_foot_z`` to
-    ``Metrics/vjump_foot_clearance_*`` while gating by posture & horizontal velocity.
+    ``Metrics/vjump_foot_clearance_*`` while gating by posture, XY-vel & yaw-vel.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8656,6 +8792,7 @@ def vertical_jump_feet_clearance(
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
+    yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     posture_gate = _vjump_posture_gate(
         env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
     )
@@ -8672,6 +8809,7 @@ def vertical_jump_feet_clearance(
         * above_crouch_gate
         * anchor_gate
         * vel_gate
+        * yaw_vel_gate
         * posture_gate
         * settle_gate
     )
@@ -8685,6 +8823,7 @@ def vertical_jump_takeoff_velocity(
     xy_std: float = 0.0,
     yaw_std: float = 0.0,
     vel_std: float = 0.0,
+    yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
@@ -8698,6 +8837,7 @@ def vertical_jump_takeoff_velocity(
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
+    yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head window only.
     posture_gate = _vjump_posture_gate(
         env, asset, head_back_std=head_back_std, foot_tilt_std=0.0
@@ -8711,6 +8851,7 @@ def vertical_jump_takeoff_velocity(
         * upright_gate
         * anchor_gate
         * vel_gate
+        * yaw_vel_gate
         * posture_gate
         * settle_gate
     )

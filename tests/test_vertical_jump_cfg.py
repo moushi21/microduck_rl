@@ -101,6 +101,7 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
         assert r[term_name].params["xy_std"] == 0.0, term_name
         assert r[term_name].params["yaw_std"] == 0.0, term_name
         assert r[term_name].params["vel_std"] == 0.0, term_name
+        assert r[term_name].params["yaw_vel_std"] == 0.0, term_name
         assert r[term_name].params["head_back_std"] == 0.0, term_name
     for term_name in ("air_time", "jump_height", "feet_clearance"):
         assert r[term_name].params["foot_tilt_std"] == 0.0, term_name
@@ -114,6 +115,9 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
     assert r["foot_tilt"].func is microduck_mdp.vertical_jump_foot_tilt_cost
     assert r["head_lateral_vel"].func is microduck_mdp.head_lateral_vel_l2
     assert r["head_pitch_vel"].func is microduck_mdp.vertical_jump_head_pitch_vel_cost
+    assert r["base_yaw_vel_penalty"].func is microduck_mdp.vertical_jump_yaw_vel_cost
+    assert r["bilateral_leg_sync"].func is microduck_mdp.vertical_jump_bilateral_leg_sync_cost
+    assert r["off_axis_joint_cost"].func is microduck_mdp.vertical_jump_off_axis_joint_cost
     # POMDP guard: no blind-position drift penalties that create stop-loss reset exploits.
     assert "xy_pos_drift" not in r
     assert "yaw_drift" not in r
@@ -131,6 +135,9 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
 
     for cost_name in (
         "single_foot_air",
+        "bilateral_leg_sync",
+        "off_axis_joint_cost",
+        "base_yaw_vel_penalty",
         "head_backtilt",
         "foot_tilt",
         "base_xy_vel_penalty",
@@ -143,6 +150,10 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
         "dof_pos_limits",
     ):
         assert r[cost_name].weight < 0.0, cost_name
+    assert r["single_foot_air"].weight == -0.5
+    assert r["bilateral_leg_sync"].weight == -0.5
+    assert r["off_axis_joint_cost"].weight == -0.5
+    assert r["base_yaw_vel_penalty"].weight == -0.2
     assert r["head_backtilt"].weight == -0.5
     assert r["foot_tilt"].weight == -0.5
     for post_discovery_cost in (
@@ -218,8 +229,18 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.18},
     ]
 
+    # Observable instantaneous yaw-rate gate activates in Stage 2 -> 0.5 rad/s
+    yvg_stages = c["yaw_vel_gate_std"].params["stages"]
+    assert yvg_stages == [
+        {"step": 0, "value": 0.0},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 1.2},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.8},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.6},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.5},
+    ]
+
     # POMDP guard: no unobservable anchor/drift curricula; in-place control is purely
-    # observable via EMA vel_gate_std + base_xy_vel_penalty (-1 -> -8).
+    # observable via EMA vel_gate_std + yaw_vel_gate_std + velocity/sync costs.
     for removed_cur in (
         "anchor_xy_std",
         "anchor_yaw_std",
@@ -230,6 +251,9 @@ def test_vertical_jump_five_stage_curriculum_alignment():
 
     for cur_name, rew_name in (
         ("single_foot_air_weight", "single_foot_air"),
+        ("bilateral_leg_sync_weight", "bilateral_leg_sync"),
+        ("off_axis_joint_weight", "off_axis_joint_cost"),
+        ("base_yaw_vel_weight", "base_yaw_vel_penalty"),
         ("head_backtilt_weight", "head_backtilt"),
         ("foot_tilt_weight", "foot_tilt"),
         ("head_lateral_vel_weight", "head_lateral_vel"),
@@ -243,6 +267,10 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         assert ws[0]["weight"] == r[rew_name].weight
         assert all(s["weight"] <= 0.0 for s in ws), cur_name
         assert ws[-1]["weight"] < ws[0]["weight"], cur_name
+    assert c["single_foot_air_weight"].params["weight_stages"][-1]["weight"] == -10.0
+    assert c["bilateral_leg_sync_weight"].params["weight_stages"][-1]["weight"] == -5.0
+    assert c["off_axis_joint_weight"].params["weight_stages"][-1]["weight"] == -5.0
+    assert c["base_yaw_vel_weight"].params["weight_stages"][-1]["weight"] == -1.5
     assert c["head_pitch_vel_weight"].params["weight_stages"] == [
         {"step": 0, "weight": 0.0},
         {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "weight": -0.02},
@@ -256,7 +284,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert c["landing_impact_weight"].params["weight_stages"][-1]["weight"] == -0.12
     assert c["termination_penalty_weight"].params["weight_stages"][-1]["weight"] == -120.0
 
-    # Play mode evaluates directly at Stage 5 final targets with vel_std=0.18 & anchor OFF
+    # Play mode evaluates directly at Stage 5 final targets with vel_std=0.18, yaw_vel_std=0.5
     play_cfg = make_microduck_vertical_jump_env_cfg(play=True)
     assert play_cfg.rewards["air_time"].params["flat_bonus"] == 0.0
     assert play_cfg.rewards["air_time"].params["threshold_min"] == 0.04
@@ -264,6 +292,10 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["jump_height"].params["min_lift"] == 0.008
     assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
     assert play_cfg.rewards["feet_clearance"].params["min_clearance"] == 0.008
+    assert play_cfg.rewards["single_foot_air"].weight == -10.0
+    assert play_cfg.rewards["bilateral_leg_sync"].weight == -5.0
+    assert play_cfg.rewards["off_axis_joint_cost"].weight == -5.0
+    assert play_cfg.rewards["base_yaw_vel_penalty"].weight == -1.5
     assert play_cfg.rewards["base_xy_vel_penalty"].weight == -8.0
     assert play_cfg.rewards["head_backtilt"].weight == -2.5
     assert play_cfg.rewards["foot_tilt"].weight == -3.5
@@ -274,6 +306,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["air_time"].params["xy_std"] == 0.0
     assert play_cfg.rewards["air_time"].params["yaw_std"] == 0.0
     assert play_cfg.rewards["air_time"].params["vel_std"] == 0.18
+    assert play_cfg.rewards["air_time"].params["yaw_vel_std"] == 0.5
     assert play_cfg.rewards["air_time"].params["head_back_std"] == 0.15
     assert play_cfg.rewards["air_time"].params["foot_tilt_std"] == 0.25
     assert play_cfg.events["reset_base"].params["pose_range"]["x"] == (0.0, 0.0)
@@ -745,3 +778,83 @@ def test_mdp_head_backtilt_and_foot_tilt_block_arch_hack():
     assert jh[1].item() < 0.01  # Head back-arch crushes jump height reward
     assert jh[2].item() < 0.01  # Backward leg fold crushes jump height reward
     assert jh[3].item() < 0.01  # 130-deg forward face-to-feet fold crushes jump height reward!
+
+
+def test_mdp_anti_twist_yaw_gate_bilateral_sync_and_off_axis_lock():
+    """Verify yaw-rate gate/cost, bilateral leg synchronization (opposite-sign L/R frames),
+    and off-axis joint lock (hip_yaw/roll, head_yaw/roll) while keeping sagittal pitch free."""
+    joint_names = [
+        "left_hip_yaw",
+        "left_hip_roll",
+        "left_hip_pitch",
+        "left_knee",
+        "left_ankle",
+        "neck_pitch",
+        "head_pitch",
+        "head_yaw",
+        "head_roll",
+        "right_hip_yaw",
+        "right_hip_roll",
+        "right_hip_pitch",
+        "right_knee",
+        "right_ankle",
+    ]
+    # env 0: clean simultaneous two-foot crouch/jump (opposite-sign L/R sagittal, 0 off-axis, 0 yaw rate)
+    # env 1: scissored legs (same-sign L/R sagittal -> dq_L + dq_R != 0) + 4 cm foot z diff + 1.5 rad/s yaw twist + 1.0 rad sideways head_yaw
+    env = _make_mock_vjump_env(
+        air_times=[(0.12, 0.12), (0.12, 0.12)],
+        com_xyz=[(0.0, 0.0, STAND_Z + 0.03), (0.0, 0.0, STAND_Z + 0.03)],
+        foot_z=[(0.04, 0.04), (0.06, 0.02)],
+        ep_step=25,
+    )
+    ang_vel = torch.tensor([[0.0, 0.0, 0.1], [0.0, 0.0, 1.5]], dtype=torch.float32)
+    q_def = torch.zeros(2, len(joint_names), dtype=torch.float32)
+    q_pos = torch.zeros(2, len(joint_names), dtype=torch.float32)
+    # env 0: symmetric crouch (+0.4 on left, -0.4 on right) + gentle neck_pitch/head_pitch nod
+    q_pos[0, [2, 3, 4]] = torch.tensor([0.4, -0.6, 0.3])
+    q_pos[0, [11, 12, 13]] = torch.tensor([-0.4, 0.6, -0.3])
+    q_pos[0, [5, 6]] = torch.tensor([-0.25, 0.20])
+    # env 1: scissor kick (+0.5 on both left & right) + splayed hips + 1.0 rad sideways head_yaw
+    q_pos[1, [2, 3, 4]] = torch.tensor([0.5, 0.5, 0.5])
+    q_pos[1, [11, 12, 13]] = torch.tensor([0.5, 0.5, 0.5])
+    q_pos[1, [0, 9, 7]] = torch.tensor([0.4, -0.4, 1.0])
+
+    robot = env.scene["robot"]
+    robot.data.root_link_ang_vel_w = ang_vel
+    robot.data.joint_pos = q_pos
+    robot.data.default_joint_pos = q_def
+    robot.find_joints = lambda pat: (
+        [i for i, n in enumerate(joint_names) if re.match(pat, n)],
+        [n for n in joint_names if re.match(pat, n)],
+    )
+
+    # Yaw-rate gate & cost
+    yaw_cost = microduck_mdp.vertical_jump_yaw_vel_cost(env)
+    assert torch.isclose(yaw_cost[0], torch.tensor(0.01), atol=1e-5)
+    assert torch.isclose(yaw_cost[1], torch.tensor(2.25), atol=1e-5)
+    assert "Metrics/vjump_yaw_rate_rads" in env.extras["log"]
+
+    jh = microduck_mdp.vertical_jump_anchored_height(
+        env,
+        sensor_name="feet_ground_contact",
+        stand_height=STAND_Z,
+        ref_lift=0.03,
+        quad_scale=1.0,
+        yaw_vel_std=0.5,
+    )
+    assert jh[0].item() > 1.90  # 0.1 rad/s keeps >96% of reward
+    assert jh[1].item() < 0.001  # 1.5 rad/s rock-and-roll twist is crushed!
+
+    # Bilateral leg sync cost
+    sync_cost = microduck_mdp.vertical_jump_bilateral_leg_sync_cost(env)
+    assert torch.isclose(sync_cost[0], torch.tensor(0.0), atol=1e-6)  # Clean two-foot crouch is 0!
+    assert torch.isclose(sync_cost[1], torch.tensor(3.0 + 0.16), atol=1e-5)  # Scissor + 4 cm z diff!
+    assert "Metrics/vjump_leg_asym_rad" in env.extras["log"]
+    assert "Metrics/vjump_foot_z_diff_m" in env.extras["log"]
+
+    # Off-axis joint lock (sagittal neck_pitch/head_pitch must remain strictly 0 cost)
+    off_cost = microduck_mdp.vertical_jump_off_axis_joint_cost(env)
+    assert torch.isclose(off_cost[0], torch.tensor(0.0), atol=1e-6)
+    assert torch.isclose(off_cost[1], torch.tensor(0.16 + 0.16 + 1.0), atol=1e-5)
+    assert "Metrics/vjump_hip_yaw_deg" in env.extras["log"]
+    assert "Metrics/vjump_head_yaw_deg" in env.extras["log"]

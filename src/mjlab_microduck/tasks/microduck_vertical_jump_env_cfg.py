@@ -36,30 +36,48 @@ Physics-grounded design (measured from ``robot_walk.xml`` + BAM M6 XL330):
     plus ``|dq_neck_pitch| <= 17.2°`` paired with progressive sagittal head/neck
     angular velocity damping (``head_pitch_vel``: 0 -> -0.02 -> -0.05 -> -0.08),
     ``self_collisions = -8.0``, and ``foot_tilt = -3.5``.
+  - **Simultaneous two-foot sync & anti-twist lock (100% observable)**:
+    - Instantaneous yaw-rate gate ``exp(-omega_z^2 / yaw_vel_std^2)`` (OFF ->
+      1.2 -> 0.8 -> 0.6 -> 0.5 rad/s) + ``base_yaw_vel_penalty`` (-0.2 -> -1.5)
+      crush both continuous spinning and back-and-forth rock-and-roll twisting.
+    - ``bilateral_leg_sync`` (-0.5 -> -5.0) penalizes sagittal L/R asymmetry
+      ``(dq_L + dq_R)^2`` + foot height mismatch ``(z_L - z_R)^2`` alongside
+      strong ``single_foot_air`` (-0.5 -> -10.0) so both legs crouch, push off,
+      and land simultaneously.
+    - ``off_axis_joint_cost`` (-0.5 -> -5.0) locks ``hip_yaw``, ``hip_roll``,
+      ``head_yaw``, and ``head_roll`` near HOME without stiffening sagittal
+      ``neck_pitch``/``head_pitch`` compliance.
   - **5-stage discover-first curriculum (0 -> 8000 iter, zero reward cliffs)**:
       Stage 1 (0–1000):    Two-foot takeoff & continuous jumping discovery
                            (air_time=10 [flat_bonus=0.25], jump_height=16, quad_scale=1.0,
-                           takeoff_vel=3 above 0.112 m; gentle head_backtilt=-0.5 &
-                           foot_tilt=-0.5 [0 cost on clean jumps, blocks Stage-1 head fold];
-                           action_rate=-0.008; posture, head_pitch_vel & velocity gates OFF).
-      Stage 2 (1000–2200): Clean posture correction & micro-jitter cutoff
+                           takeoff_vel=3 above 0.112 m; gentle head_backtilt=-0.5,
+                           foot_tilt=-0.5, bilateral_leg_sync=-0.5, off_axis_joint=-0.5,
+                           single_foot_air=-0.5, base_yaw_vel=-0.2; action_rate=-0.008;
+                           posture, head_pitch_vel, XY & yaw velocity gates OFF).
+      Stage 2 (1000–2200): Clean posture, bilateral sync & anti-twist correction
                            (head pitch window [-8°,+18°] cost=-1.5, foot_tilt=-2.0,
-                           gentle posture gates 0.50, light head_pitch_vel=-0.02;
-                           air_time flat_bonus=0, threshold_min=0.04 s; min_lift=8 mm;
-                           jump_height=20; base_xy_vel=-1.5; action_rate=-0.012).
-      Stage 3 (2200–3800): Observable EMA horizontal velocity gate ON + clearance
-                           (vel_std=0.45 m/s; base_xy_vel=-3.5; head_backtilt=-2.5;
-                           foot_tilt=-3.5; posture gates 0.25/0.35; head_pitch_vel=-0.05;
-                           jump_height=26; feet_clearance=6 [min_clearance=8 mm];
-                           termination=-120; landing_impact=-0.08; action_rate=-0.016).
-      Stage 4 (3800–5500): Tighter vertical lock + strong height push + ±5 mm CoM DR
-                           (vel_std=0.28 m/s; base_xy_vel=-6.0; head_pitch_vel=-0.08;
-                           jump_height=34; feet_clearance=12; posture gates 0.15/0.25;
-                           action_rate=-0.020).
-      Stage 5 (5500–8000): Pure in-place peak height & calm-head consolidation (2,500 iters)
-                           (vel_std=0.18 m/s; base_xy_vel=-8.0; head_pitch_vel=-0.08;
-                           jump_height=42; feet_clearance=18; landing_impact=-0.12;
-                           action_rate=-0.020).
+                           single_foot_air=-2.5, bilateral_leg_sync=-1.5, off_axis=-1.5,
+                           yaw_vel_std=1.2 rad/s, base_yaw_vel=-0.5, posture gates 0.50,
+                           light head_pitch_vel=-0.02; air_time flat_bonus=0,
+                           threshold_min=0.04 s; min_lift=8 mm; jump_height=20;
+                           base_xy_vel=-1.5; action_rate=-0.012).
+      Stage 3 (2200–3800): Observable EMA XY gate + tighter yaw/sync lock + clearance
+                           (vel_std=0.45 m/s; yaw_vel_std=0.8 rad/s; base_xy_vel=-3.5;
+                           base_yaw_vel=-1.0; single_foot_air=-5.0; bilateral_leg_sync=-3.0;
+                           off_axis=-3.0; head_backtilt=-2.5; foot_tilt=-3.5;
+                           posture gates 0.25/0.35; head_pitch_vel=-0.05; jump_height=26;
+                           feet_clearance=6 [min_clearance=8 mm]; termination=-120;
+                           landing_impact=-0.08; action_rate=-0.016).
+      Stage 4 (3800–5500): Tighter vertical/yaw/sync lock + height push + ±5 mm CoM DR
+                           (vel_std=0.28 m/s; yaw_vel_std=0.6 rad/s; base_xy_vel=-6.0;
+                           base_yaw_vel=-1.5; single_foot_air=-8.0; bilateral_leg_sync=-4.5;
+                           off_axis=-4.0; head_pitch_vel=-0.08; jump_height=34;
+                           feet_clearance=12; posture gates 0.15/0.25; action_rate=-0.020).
+      Stage 5 (5500–8000): Pure in-place bilateral peak height consolidation (2,500 iters)
+                           (vel_std=0.18 m/s; yaw_vel_std=0.5 rad/s; base_xy_vel=-8.0;
+                           base_yaw_vel=-1.5; single_foot_air=-10.0; bilateral_leg_sync=-5.0;
+                           off_axis=-5.0; head_pitch_vel=-0.08; jump_height=42;
+                           feet_clearance=18; landing_impact=-0.12; action_rate=-0.020).
 """
 
 import math
@@ -347,6 +365,7 @@ def make_microduck_vertical_jump_env_cfg(
             "xy_std": 0.0,
             "yaw_std": 0.0,
             "vel_std": 0.0,
+            "yaw_vel_std": 0.0,
             "head_back_std": 0.0,
             "foot_tilt_std": 0.0,
         },
@@ -367,6 +386,7 @@ def make_microduck_vertical_jump_env_cfg(
             "xy_std": 0.0,
             "yaw_std": 0.0,
             "vel_std": 0.0,
+            "yaw_vel_std": 0.0,
             "head_back_std": 0.0,
             "foot_tilt_std": 0.0,
         },
@@ -387,6 +407,7 @@ def make_microduck_vertical_jump_env_cfg(
             "xy_std": 0.0,
             "yaw_std": 0.0,
             "vel_std": 0.0,
+            "yaw_vel_std": 0.0,
             "head_back_std": 0.0,
             "foot_tilt_std": 0.0,
             "asset_cfg": SceneEntityCfg("robot", site_names=tuple(site_names)),
@@ -405,23 +426,44 @@ def make_microduck_vertical_jump_env_cfg(
             "xy_std": 0.0,
             "yaw_std": 0.0,
             "vel_std": 0.0,
+            "yaw_vel_std": 0.0,
             "head_back_std": 0.0,
         },
     )
 
-    # Asymmetric foot-air cost: light (-0.3) in Stage 1 so 1-step liftoff stagger does not
-    # suppress takeoff discovery, then tightens to -1.5 (Stage 2) -> -2.0 (Stage 3+).
+    # Asymmetric foot-air cost: scales with positive jump reward mass (+30/s) so
+    # staggered single-foot skipping cannot undercut simultaneous two-foot jumps.
     cfg.rewards["single_foot_air"] = RewardTermCfg(
         func=microduck_mdp.single_foot_air_cost,
-        weight=-0.3,
+        weight=-0.5,  # Ramps: -0.5 -> -2.5 -> -5.0 -> -8.0 -> -10.0
         params={"sensor_name": feet_ground_cfg.name},
     )
 
     # Primary in-place driver (100% observable via IMU & critic base_lin_vel, zero
-    # time-decaying POMDP reset loophole): ramps -1.0 -> -3.0 -> -5.0 -> -7.0.
+    # time-decaying POMDP reset loophole): ramps -1.0 -> -1.5 -> -3.5 -> -6.0 -> -8.0.
     cfg.rewards["base_xy_vel_penalty"] = RewardTermCfg(
         func=microduck_mdp.base_xy_velocity_penalty,
         weight=-1.0,
+    )
+
+    # 100% observable yaw twist rate cost (paired with yaw_vel_gate_std): ramps -0.2 -> -1.5.
+    cfg.rewards["base_yaw_vel_penalty"] = RewardTermCfg(
+        func=microduck_mdp.vertical_jump_yaw_vel_cost,
+        weight=-0.2,
+    )
+
+    # Simultaneous bilateral leg sync (sagittal L/R joint match + L/R foot height levelness):
+    # strictly ~0 on clean two-footed jumps, strongly blocks scissoring & single-leg kicks.
+    cfg.rewards["bilateral_leg_sync"] = RewardTermCfg(
+        func=microduck_mdp.vertical_jump_bilateral_leg_sync_cost,
+        weight=-0.5,  # Ramps: -0.5 -> -1.5 -> -3.0 -> -4.5 -> -5.0
+    )
+
+    # Off-axis joint lock (hip_yaw, hip_roll, head_yaw, head_roll): eliminates hip V-splay
+    # and 90-deg sideways head turning while keeping sagittal neck/head pitch compliant.
+    cfg.rewards["off_axis_joint_cost"] = RewardTermCfg(
+        func=microduck_mdp.vertical_jump_off_axis_joint_cost,
+        weight=-0.5,  # Ramps: -0.5 -> -1.5 -> -3.0 -> -4.0 -> -5.0
     )
 
     # Downward-only landing impact cost: introduced in Stage 3 after jumping is established.
@@ -883,15 +925,55 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Stage 2 posture correction & simultaneous bilateral takeoff tightening (post-discovery).
+    # Stage 2-5 posture correction, simultaneous bilateral sync & anti-twist tightening.
     cfg.curriculum["single_foot_air_weight"] = CurriculumTermCfg(
         func=microduck_mdp.reward_weight,
         params={
             "reward_name": "single_foot_air",
             "weight_stages": [
-                {"step": 0,  "weight": -0.3},
+                {"step": 0,  "weight": -0.5},
+                {"step": s2, "weight": -2.5},
+                {"step": s3, "weight": -5.0},
+                {"step": s4, "weight": -8.0},
+                {"step": s5, "weight": -10.0},
+            ],
+        },
+    )
+    cfg.curriculum["bilateral_leg_sync_weight"] = CurriculumTermCfg(
+        func=microduck_mdp.reward_weight,
+        params={
+            "reward_name": "bilateral_leg_sync",
+            "weight_stages": [
+                {"step": 0,  "weight": -0.5},
                 {"step": s2, "weight": -1.5},
-                {"step": s3, "weight": -2.0},
+                {"step": s3, "weight": -3.0},
+                {"step": s4, "weight": -4.5},
+                {"step": s5, "weight": -5.0},
+            ],
+        },
+    )
+    cfg.curriculum["off_axis_joint_weight"] = CurriculumTermCfg(
+        func=microduck_mdp.reward_weight,
+        params={
+            "reward_name": "off_axis_joint_cost",
+            "weight_stages": [
+                {"step": 0,  "weight": -0.5},
+                {"step": s2, "weight": -1.5},
+                {"step": s3, "weight": -3.0},
+                {"step": s4, "weight": -4.0},
+                {"step": s5, "weight": -5.0},
+            ],
+        },
+    )
+    cfg.curriculum["base_yaw_vel_weight"] = CurriculumTermCfg(
+        func=microduck_mdp.reward_weight,
+        params={
+            "reward_name": "base_yaw_vel_penalty",
+            "weight_stages": [
+                {"step": 0,  "weight": -0.2},
+                {"step": s2, "weight": -0.5},
+                {"step": s3, "weight": -1.0},
+                {"step": s4, "weight": -1.5},
             ],
         },
     )
@@ -982,6 +1064,23 @@ def make_microduck_vertical_jump_env_cfg(
                 {"step": s3, "value": 0.45},
                 {"step": s4, "value": 0.28},
                 {"step": s5, "value": 0.18},
+            ],
+        },
+    )
+
+    # Multiplicative 100% observable instantaneous yaw-rate gate (OFF -> 1.2 -> 0.8 ->
+    # 0.6 -> 0.5 rad/s): eliminates rock-and-roll twist spinning without POMDP reset traps.
+    cfg.curriculum["yaw_vel_gate_std"] = CurriculumTermCfg(
+        func=microduck_mdp.vertical_jump_multi_param_curriculum,
+        params={
+            "reward_names": _anchored_terms,
+            "param_name": "yaw_vel_std",
+            "stages": [
+                {"step": 0,  "value": 0.0},
+                {"step": s2, "value": 1.2},
+                {"step": s3, "value": 0.8},
+                {"step": s4, "value": 0.6},
+                {"step": s5, "value": 0.5},
             ],
         },
     )
@@ -1089,7 +1188,10 @@ def make_microduck_vertical_jump_env_cfg(
         cfg.rewards["feet_clearance"].weight = 18.0
         cfg.rewards["feet_clearance"].params["min_clearance"] = 0.008
         cfg.rewards["base_lin_vel_z"].weight = 3.0
-        cfg.rewards["single_foot_air"].weight = -2.0
+        cfg.rewards["single_foot_air"].weight = -10.0
+        cfg.rewards["bilateral_leg_sync"].weight = -5.0
+        cfg.rewards["off_axis_joint_cost"].weight = -5.0
+        cfg.rewards["base_yaw_vel_penalty"].weight = -1.5
         cfg.rewards["head_backtilt"].weight = -2.5
         cfg.rewards["foot_tilt"].weight = -3.5
         cfg.rewards["head_lateral_vel"].weight = -0.08
@@ -1102,6 +1204,7 @@ def make_microduck_vertical_jump_env_cfg(
             cfg.rewards[_name].params["xy_std"] = 0.0
             cfg.rewards[_name].params["yaw_std"] = 0.0
             cfg.rewards[_name].params["vel_std"] = 0.18
+            cfg.rewards[_name].params["yaw_vel_std"] = 0.5
             cfg.rewards[_name].params["head_back_std"] = 0.15
         for _name in _aerial_terms:
             cfg.rewards[_name].params["foot_tilt_std"] = 0.25
@@ -1113,6 +1216,9 @@ def make_microduck_vertical_jump_env_cfg(
             "feet_clearance_weight",
             "feet_clearance_min_clearance",
             "single_foot_air_weight",
+            "bilateral_leg_sync_weight",
+            "off_axis_joint_weight",
+            "base_yaw_vel_weight",
             "head_backtilt_weight",
             "foot_tilt_weight",
             "head_lateral_vel_weight",
@@ -1120,6 +1226,7 @@ def make_microduck_vertical_jump_env_cfg(
             "posture_head_back_std",
             "posture_foot_tilt_std",
             "vel_gate_std",
+            "yaw_vel_gate_std",
             "base_xy_vel_weight",
             "termination_penalty_weight",
             "landing_impact_weight",
