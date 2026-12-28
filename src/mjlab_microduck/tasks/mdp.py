@@ -8247,14 +8247,14 @@ def vertical_jump_yaw_vel_cost(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0, capped at 25.0; pair with negative weight) penalizing yaw twist rate."""
+    """Cost (>= 0, capped at 4.0; pair with negative weight) penalizing yaw twist rate."""
     asset: Entity = env.scene[asset_cfg.name]
     ang_vel = getattr(asset.data, "root_link_ang_vel_w", None)
     if ang_vel is None:
         return torch.zeros(env.num_envs, device=env.device)
     omega_z = torch.nan_to_num(ang_vel[:, 2], nan=0.0)
     env.extras["log"]["Metrics/vjump_yaw_rate_rads"] = torch.mean(torch.abs(omega_z))
-    return torch.clamp(torch.square(omega_z), max=25.0)
+    return torch.clamp(torch.square(omega_z), max=4.0)
 
 
 def vertical_jump_bilateral_leg_sync_cost(
@@ -8263,7 +8263,7 @@ def vertical_jump_bilateral_leg_sync_cost(
     foot_z_scale: float = 100.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0, capped at 4.0; pair with negative weight) enforcing simultaneous two-foot motion.
+    """Cost (>= 0, capped at 2.0; pair with negative weight) enforcing simultaneous two-foot motion.
 
     Penalizes sagittal left/right joint asymmetry ``(dq_L + dq_R)^2`` across
     ``(hip_pitch, knee, ankle)`` (Microduck's left and right leg frames use opposite
@@ -8307,14 +8307,14 @@ def vertical_jump_bilateral_leg_sync_cost(
         cost = cost + foot_z_scale * torch.square(z_diff)
         env.extras["log"]["Metrics/vjump_foot_z_diff_m"] = torch.mean(torch.abs(z_diff))
 
-    return torch.clamp(cost, max=4.0)
+    return torch.clamp(cost, max=2.0)
 
 
 def vertical_jump_off_axis_joint_cost(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0, capped at 4.0; pair with negative weight) locking off-axis yaw/roll joints.
+    """Cost (>= 0, capped at 2.0; pair with negative weight) locking off-axis yaw/roll joints.
 
     Targets ``(left_hip_yaw, right_hip_yaw, left_hip_roll, right_hip_roll, head_yaw, head_roll)``
     individually near their HOME angles — stopping hip V-splay/twisting and sideways head turning
@@ -8349,7 +8349,7 @@ def vertical_jump_off_axis_joint_cost(
         env.extras["log"]["Metrics/vjump_head_yaw_deg"] = torch.mean(torch.abs(dq[:, 4])) * (
             180.0 / math.pi
         )
-    return torch.clamp(torch.sum(torch.square(dq), dim=1), max=4.0)
+    return torch.clamp(torch.sum(torch.square(dq), dim=1), max=2.0)
 
 
 def _vjump_head_back_tilt(
