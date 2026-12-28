@@ -39,20 +39,22 @@ Physics-grounded design (measured from ``robot_walk.xml`` + BAM M6 XL330):
   - **5-stage discover-first curriculum (0 -> 8000 iter, zero reward cliffs)**:
       Stage 1 (0–1000):    Two-foot takeoff & continuous jumping discovery
                            (air_time=10 [flat_bonus=0.25], jump_height=16, quad_scale=1.0,
-                           takeoff_vel=3 above 0.112 m; action_rate=-0.008;
-                           posture, head_pitch_vel & velocity gates OFF).
+                           takeoff_vel=3 above 0.112 m; gentle head_backtilt=-0.5 &
+                           foot_tilt=-0.5 [0 cost on clean jumps, blocks Stage-1 head fold];
+                           action_rate=-0.008; posture, head_pitch_vel & velocity gates OFF).
       Stage 2 (1000–2200): Clean posture correction & micro-jitter cutoff
-                           (head pitch window [-8°,+18°] cost=-3.0, foot_tilt=-3.5,
-                           light head_pitch_vel=-0.02, posture gates; air_time flat_bonus=0,
-                           threshold_min=0.04 s; min_lift=8 mm; jump_height=20;
-                           base_xy_vel=-1.5; action_rate=-0.012).
+                           (head pitch window [-8°,+18°] cost=-1.5, foot_tilt=-2.0,
+                           gentle posture gates 0.50, light head_pitch_vel=-0.02;
+                           air_time flat_bonus=0, threshold_min=0.04 s; min_lift=8 mm;
+                           jump_height=20; base_xy_vel=-1.5; action_rate=-0.012).
       Stage 3 (2200–3800): Observable EMA horizontal velocity gate ON + clearance
-                           (vel_std=0.45 m/s; base_xy_vel=-3.5; head_pitch_vel=-0.05;
+                           (vel_std=0.45 m/s; base_xy_vel=-3.5; head_backtilt=-2.5;
+                           foot_tilt=-3.5; posture gates 0.25/0.35; head_pitch_vel=-0.05;
                            jump_height=26; feet_clearance=6 [min_clearance=8 mm];
                            termination=-120; landing_impact=-0.08; action_rate=-0.016).
       Stage 4 (3800–5500): Tighter vertical lock + strong height push + ±5 mm CoM DR
                            (vel_std=0.28 m/s; base_xy_vel=-6.0; head_pitch_vel=-0.08;
-                           jump_height=34; feet_clearance=12; posture gates tightened;
+                           jump_height=34; feet_clearance=12; posture gates 0.15/0.25;
                            action_rate=-0.020).
       Stage 5 (5500–8000): Pure in-place peak height & calm-head consolidation (2,500 iters)
                            (vel_std=0.18 m/s; base_xy_vel=-8.0; head_pitch_vel=-0.08;
@@ -432,15 +434,16 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Anti-back-arch head cost (backward arching only) & deadzoned sole-tilt cost (>35°):
-    # introduced in Stage 2 after takeoff is established so early exploration is untaxed.
+    # Head pitch window [-8°, +18°] & deadzoned sole-tilt (>35°): gentle (-0.5) from
+    # step 0 (strictly 0 cost on clean upright jumps, prevents learning a 130° head-fold
+    # habit during Stage 1 that would otherwise cliff at Stage 2 entry).
     cfg.rewards["head_backtilt"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_head_backtilt_cost,
-        weight=0.0,  # Ramps: 0 -> -2.0 (Stage 2+)
+        weight=-0.5,  # Ramps: -0.5 -> -1.5 (Stage 2) -> -2.5 (Stage 3+)
     )
     cfg.rewards["foot_tilt"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_foot_tilt_cost,
-        weight=0.0,  # Ramps: 0 -> -1.5 (Stage 2+)
+        weight=-0.5,  # Ramps: -0.5 -> -2.0 (Stage 2) -> -3.5 (Stage 3+)
     )
 
     # Terminal fall/collapse/out-of-bounds/body-ground-touch penalty prevents kamikaze leaps
@@ -897,8 +900,9 @@ def make_microduck_vertical_jump_env_cfg(
         params={
             "reward_name": "head_backtilt",
             "weight_stages": [
-                {"step": 0,  "weight": 0.0},
-                {"step": s2, "weight": -3.0},
+                {"step": 0,  "weight": -0.5},
+                {"step": s2, "weight": -1.5},
+                {"step": s3, "weight": -2.5},
             ],
         },
     )
@@ -907,8 +911,9 @@ def make_microduck_vertical_jump_env_cfg(
         params={
             "reward_name": "foot_tilt",
             "weight_stages": [
-                {"step": 0,  "weight": 0.0},
-                {"step": s2, "weight": -3.5},
+                {"step": 0,  "weight": -0.5},
+                {"step": s2, "weight": -2.0},
+                {"step": s3, "weight": -3.5},
             ],
         },
     )
@@ -935,7 +940,7 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Multiplicative posture gates (OFF in Stage 1, enabled in Stage 2, tightened in Stage 4).
+    # Multiplicative posture gates (OFF in Stage 1, gentle 0.50 in Stage 2 -> 0.25 -> 0.15).
     _anchored_terms = ("air_time", "jump_height", "feet_clearance", "base_lin_vel_z")
     _aerial_terms = ("air_time", "jump_height", "feet_clearance")
     cfg.curriculum["posture_head_back_std"] = CurriculumTermCfg(
@@ -945,7 +950,8 @@ def make_microduck_vertical_jump_env_cfg(
             "param_name": "head_back_std",
             "stages": [
                 {"step": 0,  "value": 0.0},
-                {"step": s2, "value": 0.25},
+                {"step": s2, "value": 0.50},
+                {"step": s3, "value": 0.25},
                 {"step": s4, "value": 0.15},
             ],
         },
@@ -957,7 +963,8 @@ def make_microduck_vertical_jump_env_cfg(
             "param_name": "foot_tilt_std",
             "stages": [
                 {"step": 0,  "value": 0.0},
-                {"step": s2, "value": 0.35},
+                {"step": s2, "value": 0.50},
+                {"step": s3, "value": 0.35},
                 {"step": s4, "value": 0.25},
             ],
         },
@@ -1083,7 +1090,7 @@ def make_microduck_vertical_jump_env_cfg(
         cfg.rewards["feet_clearance"].params["min_clearance"] = 0.008
         cfg.rewards["base_lin_vel_z"].weight = 3.0
         cfg.rewards["single_foot_air"].weight = -2.0
-        cfg.rewards["head_backtilt"].weight = -3.0
+        cfg.rewards["head_backtilt"].weight = -2.5
         cfg.rewards["foot_tilt"].weight = -3.5
         cfg.rewards["head_lateral_vel"].weight = -0.08
         cfg.rewards["head_pitch_vel"].weight = -0.08

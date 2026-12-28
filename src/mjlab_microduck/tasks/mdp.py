@@ -8347,11 +8347,11 @@ def vertical_jump_head_backtilt_cost(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0; pair with negative weight) penalizing ONLY backward head arching."""
+    """Cost (>= 0, capped at 3.0; pair with negative weight) for head pitch outside [-8°, +18°]."""
     asset: Entity = env.scene[asset_cfg.name]
     head_back_tilt = _vjump_head_back_tilt(env, asset)
     env.extras["log"]["Metrics/vjump_head_backtilt"] = torch.mean(head_back_tilt)
-    return 3.0 * torch.square(head_back_tilt)
+    return torch.clamp(3.0 * torch.square(head_back_tilt), max=3.0)
 
 
 def vertical_jump_foot_tilt_cost(
