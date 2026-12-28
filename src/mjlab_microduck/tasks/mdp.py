@@ -8112,6 +8112,11 @@ def record_vertical_jump_anchor(
     env._vjump_anchor_yaw[env_ids] = _vjump_quat_to_yaw(quat)
     if hasattr(env, "_vjump_vel_ema") and env._vjump_vel_ema.shape[0] == env.num_envs:
         env._vjump_vel_ema[env_ids] = 0.0
+    if hasattr(env, "_vjump_in_flight") and env._vjump_in_flight.shape[0] == env.num_envs:
+        env._vjump_in_flight[env_ids] = False
+        env._vjump_peak_lift[env_ids] = 0.0
+        env._vjump_peak_gate[env_ids] = 1.0
+        env._vjump_last_peak_lift[env_ids] = 0.0
 
 
 def _get_vjump_anchor(
@@ -8314,11 +8319,13 @@ def vertical_jump_off_axis_joint_cost(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0, capped at 2.0; pair with negative weight) locking off-axis yaw/roll joints.
+    """Cost (>= 0, capped at 8.0; pair with negative weight) locking off-axis yaw/roll joints.
 
-    Targets ``(left_hip_yaw, right_hip_yaw, left_hip_roll, right_hip_roll, head_yaw, head_roll)``
-    individually near their HOME angles — stopping hip V-splay/twisting and sideways head turning
-    while keeping sagittal ``neck_pitch``/``head_pitch`` compliance completely free.
+    Uses L1 + 0.5*L2 (``|dq| + 0.5 * dq^2``) across
+    ``(left_hip_yaw, right_hip_yaw, left_hip_roll, right_hip_roll, head_yaw, head_roll)``
+    with a high ceiling (8.0) so large excursions (e.g. 80° head_yaw + 26° hip_yaw ≈ 3.4)
+    never saturate into a zero-gradient flat cap while sagittal ``neck_pitch``/``head_pitch``
+    compliance stays completely free.
     """
     asset: Entity = env.scene[asset_cfg.name]
     jids = getattr(env, "_vjump_off_axis_jids", None)
@@ -8349,28 +8356,51 @@ def vertical_jump_off_axis_joint_cost(
         env.extras["log"]["Metrics/vjump_head_yaw_deg"] = torch.mean(torch.abs(dq[:, 4])) * (
             180.0 / math.pi
         )
-    return torch.clamp(torch.sum(torch.square(dq), dim=1), max=2.0)
+    per_joint = torch.abs(dq) + 0.5 * torch.square(dq)
+    return torch.clamp(torch.sum(per_joint, dim=1), max=8.0)
+
+
+def _vjump_head_yaw_err_sq(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+) -> torch.Tensor:
+    """Return ``dq_head_yaw^2 + dq_head_roll^2`` for multiplicative front-facing head gating."""
+    jids = getattr(env, "_vjump_head_yr_jids", None)
+    if jids is None:
+        jids = []
+        if hasattr(asset, "find_joints"):
+            for jname in ("head_yaw", "head_roll"):
+                found, _ = asset.find_joints(rf"^{jname}$")
+                if found:
+                    jids.append(int(found[0]))
+        setattr(env, "_vjump_head_yr_jids", jids)
+    if not jids or not hasattr(asset.data, "joint_pos") or not hasattr(asset.data, "default_joint_pos"):
+        return torch.zeros(env.num_envs, device=env.device)
+    q = torch.nan_to_num(asset.data.joint_pos[:, jids], nan=0.0)
+    q_def = torch.nan_to_num(asset.data.default_joint_pos[:, jids], nan=0.0)
+    return torch.sum(torch.square(q - q_def), dim=1)
 
 
 def _vjump_head_back_tilt(
     env: ManagerBasedRlEnv,
     asset: Entity,
     head_site_name: str = "head_imu",
-    max_back_deg: float = 8.0,
-    max_fwd_deg: float = 18.0,
-    max_neck_rad: float = 0.30,
+    max_back_deg: float = 25.0,
+    max_fwd_deg: float = 35.0,
+    max_neck_rad: float = 0.65,
 ) -> torch.Tensor:
-    """Compute signed head-pitch excursion outside the clean ``[-max_back_deg, +max_fwd_deg]`` window.
+    """Compute signed head-pitch excursion outside the natural countermovement window ``[-25°, +35°]``.
 
     Verified on ``robot_walk.xml``: ``head_imu`` local X points UP (``R[2,0] = +1``)
     and local -Z points forward along the beak (``R[2,2] = 0`` at HOME), so
     ``pitch = atan2(R[2,2], R[2,0])`` measures exact signed forward-bow pitch across
-    the entire ``[-180°, +180°]`` circle:
-      - ``-8° .. +18°`` (gentle shock-absorption nod): strictly ``0.0`` (never taxes takeoff).
-      - ``< -8°`` (backward arching, e.g. -90°): penalized linearly in radians.
-      - ``> +18°`` (excessive forward bobbing / face-to-feet tuck): penalized linearly
-        in radians with no >90° sine wrap-around loophole.
-      - ``|dq_neck_pitch| > 0.30 rad`` (~17.2°): adds excess neck swing error.
+    ``[-180°, +180°]``. Also checks yaw-invariant total tilt ``acos(R[2,0])`` above
+    ``max_fwd_deg`` so turning ``head_yaw = 80°`` cannot hide pitch tilt inside roll:
+      - ``-25° .. +35°`` (crouch forward nod -> takeoff upward arm-swing substitute):
+        strictly ``0.0`` cost so the 280 g head boosts vertical impulse naturally.
+      - ``< -25°`` (backward arching, e.g. -90°): penalized linearly in radians.
+      - ``> +35°`` (face-to-feet pike folding, e.g. +130°): penalized linearly in radians.
+      - ``|dq_neck_pitch| > 0.65 rad`` (~37°): adds excess neck swing error.
     """
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_head_site_ids", (head_site_name,))
     if site_ids is None:
@@ -8383,10 +8413,12 @@ def _vjump_head_back_tilt(
 
     back_err = torch.clamp(-pitch_rad - math.radians(max_back_deg), min=0.0)
     fwd_err = torch.clamp(pitch_rad - math.radians(max_fwd_deg), min=0.0)
-    err = back_err + fwd_err
+    # Yaw-invariant tilt excess prevents hiding excessive neck pitch via 80-deg head_yaw.
+    total_tilt = torch.acos(torch.clamp(x_axis_z, min=-1.0, max=1.0))
+    tilt_excess = torch.clamp(total_tilt - math.radians(max_fwd_deg), min=0.0)
+    err = torch.maximum(back_err + fwd_err, tilt_excess)
 
-    # Also guard excessive neck_pitch excursion (>17.2 deg from default) when joint
-    # data is available on the entity (skipped cleanly on lightweight site-only mocks).
+    # Guard excessive neck_pitch excursion (>37 deg from default) when joint data is available.
     if hasattr(asset, "find_joints") and hasattr(asset.data, "joint_pos"):
         neck_id = getattr(env, "_vjump_neck_pitch_jid", None)
         if neck_id is None:
@@ -8455,17 +8487,21 @@ def _vjump_posture_gate(
     asset: Entity,
     head_back_std: float = 0.12,
     foot_tilt_std: float = 0.30,
+    head_yaw_std: float = 0.0,
 ) -> torch.Tensor:
-    """Multiplicative posture gate preventing head back-arch and backward leg-folding hacks.
+    """Multiplicative posture gate preventing head arch/fold, sideways head_yaw, and leg-folding.
 
-    Returns 1.0 during clean vertical crouch/takeoff (even with inertial forward head nod
-    and up to 35° toe-off foot pitch), while collapsing toward 0 on backward head arching
-    or backward leg folding.
+    Returns 1.0 during clean front-facing vertical jumps (including natural crouch-nod
+    to takeoff-upward head pitch swing in ``[-25°, +35°]`` and up to 35° toe-off foot pitch),
+    while collapsing toward 0 on sideways head turning, backward arching, or leg folding.
     """
     gate = torch.ones(env.num_envs, device=env.device)
     if head_back_std > 0.0:
         head_back_tilt = _vjump_head_back_tilt(env, asset)
         gate = gate * torch.exp(-torch.square(head_back_tilt) / head_back_std)
+    if head_yaw_std > 0.0:
+        head_yr_sq = _vjump_head_yaw_err_sq(env, asset)
+        gate = gate * torch.exp(-head_yr_sq / head_yaw_std)
     if foot_tilt_std > 0.0:
         foot_err = _vjump_foot_tilt_err(env, asset)
         gate = gate * torch.exp(-foot_err / foot_tilt_std)
@@ -8607,6 +8643,7 @@ def vertical_jump_anchored_air_time(
     vel_std: float = 0.0,
     yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
+    head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
@@ -8637,7 +8674,11 @@ def vertical_jump_anchored_air_time(
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     posture_gate = _vjump_posture_gate(
-        env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
+        env,
+        asset,
+        head_back_std=head_back_std,
+        foot_tilt_std=foot_tilt_std,
+        head_yaw_std=head_yaw_std,
     )
 
     excess_air = torch.clamp(min_air_time - threshold_min, min=0.0, max=threshold_max)
@@ -8696,6 +8737,7 @@ def vertical_jump_anchored_height(
     vel_std: float = 0.0,
     yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
+    head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
@@ -8722,7 +8764,11 @@ def vertical_jump_anchored_height(
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     posture_gate = _vjump_posture_gate(
-        env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
+        env,
+        asset,
+        head_back_std=head_back_std,
+        foot_tilt_std=foot_tilt_std,
+        head_yaw_std=head_yaw_std,
     )
 
     lift_m = torch.clamp(com_z - stand_height, min=0.0, max=max_lift)
@@ -8746,6 +8792,94 @@ def vertical_jump_anchored_height(
     )
 
 
+def vertical_jump_apex_bonus(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    stand_height: float = 0.115,
+    min_peak: float = 0.010,
+    ref_peak: float = 0.03,
+    max_peak: float = 0.12,
+    xy_std: float = 0.0,
+    yaw_std: float = 0.0,
+    vel_std: float = 0.0,
+    yaw_vel_std: float = 0.0,
+    head_back_std: float = 0.15,
+    head_yaw_std: float = 0.0,
+    foot_tilt_std: float = 0.25,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """One-shot peak-height bonus paid strictly on clean landing after two-foot flight.
+
+    Tracks per-env ``peak_lift`` during simultaneous two-foot flight and rewards
+    ``0.5 * norm + norm^2`` (where ``norm = (peak_lift - min_peak) / ref_peak``) on
+    the landing step, gated by BOTH the apex step's quality gate and the landing
+    step's quality gate. Makes one deep 5–7 cm countermovement leap earn 10–20x more
+    than fast shallow 2 cm pogo-hopping while paying zero on kamikaze crashes.
+    """
+    from mjlab.sensor import ContactSensor
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    current_air_time = sensor.data.current_air_time
+    assert current_air_time is not None
+    min_air_time = torch.min(current_air_time, dim=1).values
+    in_air = min_air_time > 0.0
+
+    asset: Entity = env.scene[asset_cfg.name]
+    com_z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
+    )
+    lift_m = torch.clamp(com_z - stand_height, min=0.0, max=max_peak)
+
+    g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
+    yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
+    posture_gate = _vjump_posture_gate(
+        env,
+        asset,
+        head_back_std=head_back_std,
+        foot_tilt_std=foot_tilt_std,
+        head_yaw_std=head_yaw_std,
+    )
+    step_gate = upright_gate * anchor_gate * vel_gate * yaw_vel_gate * posture_gate
+
+    if not hasattr(env, "_vjump_in_flight") or env._vjump_in_flight.shape[0] != env.num_envs:
+        env._vjump_in_flight = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        env._vjump_peak_lift = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_peak_gate = torch.ones(env.num_envs, device=env.device)
+        env._vjump_last_peak_lift = torch.zeros(env.num_envs, device=env.device)
+
+    settle_ok = env.episode_length_buf > 12
+    # Detect transition from simultaneous two-foot flight to touchdown.
+    landed = env._vjump_in_flight & (~in_air) & settle_ok
+
+    excess_peak = torch.clamp(env._vjump_peak_lift - min_peak, min=0.0, max=max_peak)
+    norm_peak = excess_peak / ref_peak
+    peak_score = 0.5 * norm_peak + torch.square(norm_peak)
+    bonus = landed.float() * peak_score * env._vjump_peak_gate * step_gate
+
+    if torch.any(landed):
+        env._vjump_last_peak_lift = torch.where(
+            landed, env._vjump_peak_lift, env._vjump_last_peak_lift
+        )
+
+    # Update per-flight peak tracker for currently airborne envs; clear landed/grounded envs.
+    new_peak = in_air & (lift_m > env._vjump_peak_lift)
+    env._vjump_peak_lift = torch.where(
+        in_air, torch.maximum(env._vjump_peak_lift, lift_m), torch.zeros_like(lift_m)
+    )
+    env._vjump_peak_gate = torch.where(
+        in_air,
+        torch.where(new_peak, step_gate, env._vjump_peak_gate),
+        torch.ones_like(step_gate),
+    )
+    env._vjump_in_flight = in_air & settle_ok
+
+    env.extras["log"]["Metrics/vjump_peak_lift_m"] = torch.mean(env._vjump_last_peak_lift)
+    return bonus
+
+
 def vertical_jump_feet_clearance(
     env: ManagerBasedRlEnv,
     sensor_name: str,
@@ -8759,6 +8893,7 @@ def vertical_jump_feet_clearance(
     vel_std: float = 0.0,
     yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
+    head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
@@ -8794,7 +8929,11 @@ def vertical_jump_feet_clearance(
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     posture_gate = _vjump_posture_gate(
-        env, asset, head_back_std=head_back_std, foot_tilt_std=foot_tilt_std
+        env,
+        asset,
+        head_back_std=head_back_std,
+        foot_tilt_std=foot_tilt_std,
+        head_yaw_std=head_yaw_std,
     )
     settle_gate = (env.episode_length_buf > 10).float()
 
@@ -8825,6 +8964,7 @@ def vertical_jump_takeoff_velocity(
     vel_std: float = 0.0,
     yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
+    head_yaw_std: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Observable upward takeoff velocity bootstrap strictly above ``min_height``."""
@@ -8838,9 +8978,13 @@ def vertical_jump_takeoff_velocity(
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
-    # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head window only.
+    # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head window & yaw.
     posture_gate = _vjump_posture_gate(
-        env, asset, head_back_std=head_back_std, foot_tilt_std=0.0
+        env,
+        asset,
+        head_back_std=head_back_std,
+        foot_tilt_std=0.0,
+        head_yaw_std=head_yaw_std,
     )
 
     in_band = ((com_z > min_height) & (com_z < max_height)).float()
