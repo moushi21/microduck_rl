@@ -8117,6 +8117,11 @@ def record_vertical_jump_anchor(
         env._vjump_peak_lift[env_ids] = 0.0
         env._vjump_peak_gate[env_ids] = 1.0
         env._vjump_last_peak_lift[env_ids] = 0.0
+        env._vjump_spring_load[env_ids] = 0.0
+        env._vjump_crouch_depth[env_ids] = 0.0
+        env._vjump_ground_steps[env_ids] = 0
+        env._vjump_flight_spring[env_ids] = 0.0
+        env._vjump_last_crouch_depth[env_ids] = 0.0
 
 
 def _get_vjump_anchor(
@@ -8381,35 +8386,49 @@ def _vjump_head_yaw_err_sq(
     return torch.sum(torch.square(q - q_def), dim=1)
 
 
-def _vjump_head_back_tilt(
+def _vjump_head_pitch_rad(
     env: ManagerBasedRlEnv,
     asset: Entity,
     head_site_name: str = "head_imu",
-    max_back_deg: float = 25.0,
-    max_fwd_deg: float = 35.0,
-    max_neck_rad: float = 0.65,
-) -> torch.Tensor:
-    """Compute signed head-pitch excursion outside the natural countermovement window ``[-25°, +35°]``.
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return ``(pitch_rad, x_axis_z)`` for ``head_imu``, or ``None`` if site data is absent.
 
     Verified on ``robot_walk.xml``: ``head_imu`` local X points UP (``R[2,0] = +1``)
     and local -Z points forward along the beak (``R[2,2] = 0`` at HOME), so
-    ``pitch = atan2(R[2,2], R[2,0])`` measures exact signed forward-bow pitch across
-    ``[-180°, +180°]``. Also checks yaw-invariant total tilt ``acos(R[2,0])`` above
-    ``max_fwd_deg`` so turning ``head_yaw = 80°`` cannot hide pitch tilt inside roll:
-      - ``-25° .. +35°`` (crouch forward nod -> takeoff upward arm-swing substitute):
-        strictly ``0.0`` cost so the 280 g head boosts vertical impulse naturally.
-      - ``< -25°`` (backward arching, e.g. -90°): penalized linearly in radians.
-      - ``> +35°`` (face-to-feet pike folding, e.g. +130°): penalized linearly in radians.
-      - ``|dq_neck_pitch| > 0.65 rad`` (~37°): adds excess neck swing error.
+    ``pitch_rad = atan2(R[2,2], R[2,0])`` is positive for nose-down (+20° crouch nod)
+    and negative for nose-up (-18° upward takeoff stretch).
     """
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_head_site_ids", (head_site_name,))
     if site_ids is None:
-        return torch.zeros(env.num_envs, device=env.device)
+        return None
     q = torch.nan_to_num(asset.data.site_quat_w[:, site_ids[0], :], nan=0.0)
     w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
     x_axis_z = 2.0 * (x * z - w * y)
     z_axis_z = 1.0 - 2.0 * (x * x + y * y)
-    pitch_rad = torch.atan2(z_axis_z, x_axis_z)
+    return torch.atan2(z_axis_z, x_axis_z), x_axis_z
+
+
+def _vjump_head_back_tilt(
+    env: ManagerBasedRlEnv,
+    asset: Entity,
+    head_site_name: str = "head_imu",
+    max_back_deg: float = 30.0,
+    max_fwd_deg: float = 35.0,
+    max_neck_rad: float = 0.65,
+) -> torch.Tensor:
+    """Compute signed head-pitch excursion outside the natural countermovement window ``[-30°, +35°]``.
+
+    Also checks yaw-invariant total tilt ``acos(R[2,0])`` above ``max_fwd_deg`` so turning
+    ``head_yaw = 80°`` cannot hide pitch tilt inside roll:
+      - ``-30° .. +35°`` (crouch forward nod -> takeoff upward stretch): strictly ``0.0`` cost.
+      - ``< -30°`` (backward arching, e.g. -90°): penalized linearly in radians.
+      - ``> +35°`` (face-to-feet pike folding, e.g. +130°): penalized linearly in radians.
+      - ``|dq_neck_pitch| > 0.65 rad`` (~37°): adds excess neck swing error.
+    """
+    head_info = _vjump_head_pitch_rad(env, asset, head_site_name=head_site_name)
+    if head_info is None:
+        return torch.zeros(env.num_envs, device=env.device)
+    pitch_rad, x_axis_z = head_info
 
     back_err = torch.clamp(-pitch_rad - math.radians(max_back_deg), min=0.0)
     fwd_err = torch.clamp(pitch_rad - math.radians(max_fwd_deg), min=0.0)
@@ -8799,6 +8818,10 @@ def vertical_jump_apex_bonus(
     min_peak: float = 0.010,
     ref_peak: float = 0.03,
     max_peak: float = 0.12,
+    spring_boost: float = 0.0,
+    crouch_ref_depth: float = 0.030,
+    crouch_head_target_deg: float = 20.0,
+    crouch_head_std_deg: float = 25.0,
     xy_std: float = 0.0,
     yaw_std: float = 0.0,
     vel_std: float = 0.0,
@@ -8812,9 +8835,12 @@ def vertical_jump_apex_bonus(
 
     Tracks per-env ``peak_lift`` during simultaneous two-foot flight and rewards
     ``0.5 * norm + norm^2`` (where ``norm = (peak_lift - min_peak) / ref_peak``) on
-    the landing step, gated by BOTH the apex step's quality gate and the landing
-    step's quality gate. Makes one deep 5–7 cm countermovement leap earn 10–20x more
-    than fast shallow 2 cm pogo-hopping while paying zero on kamikaze crashes.
+    the landing step, weighted by the geometric mean ``sqrt(peak_gate * landing_gate)``.
+    When ``spring_boost > 0`` (e.g. ``1.0``), multiplies the landing bonus by
+    ``(1 - 0.5*spring_boost) + 1.5*spring_boost * spring_load`` (0.5x -> 2.0x) where
+    ``spring_load`` measures the elastic hip-knee-ankle crouch depth (target 3 cm) and
+    forward head-down tuck (+20°) loaded right before takeoff — 100% unfarmable since
+    crouching without converting into a high landed jump pays strictly 0.0.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8829,6 +8855,7 @@ def vertical_jump_apex_bonus(
         asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
     )
     lift_m = torch.clamp(com_z - stand_height, min=0.0, max=max_peak)
+    crouch_depth = torch.clamp(stand_height - com_z, min=0.0, max=0.05)
 
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
     upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
@@ -8849,20 +8876,72 @@ def vertical_jump_apex_bonus(
         env._vjump_peak_lift = torch.zeros(env.num_envs, device=env.device)
         env._vjump_peak_gate = torch.ones(env.num_envs, device=env.device)
         env._vjump_last_peak_lift = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_spring_load = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_crouch_depth = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_ground_steps = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        env._vjump_flight_spring = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_last_crouch_depth = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_last_crouch_pitch_deg = torch.tensor(0.0, device=env.device)
 
     settle_ok = env.episode_length_buf > 12
-    # Detect transition from simultaneous two-foot flight to touchdown.
+    # Detect transitions: takeoff (ground -> air) and landing (air -> ground).
+    took_off = (~env._vjump_in_flight) & in_air & settle_ok
     landed = env._vjump_in_flight & (~in_air) & settle_ok
+
+    # Snapshot loaded countermovement spring at liftoff and reset ground trackers.
+    env._vjump_flight_spring = torch.where(
+        took_off, env._vjump_spring_load, env._vjump_flight_spring
+    )
+    env._vjump_last_crouch_depth = torch.where(
+        took_off, env._vjump_crouch_depth, env._vjump_last_crouch_depth
+    )
 
     excess_peak = torch.clamp(env._vjump_peak_lift - min_peak, min=0.0, max=max_peak)
     norm_peak = excess_peak / ref_peak
     peak_score = 0.5 * norm_peak + torch.square(norm_peak)
-    bonus = landed.float() * peak_score * env._vjump_peak_gate * step_gate
+    comb_gate = torch.sqrt(torch.clamp(env._vjump_peak_gate * step_gate, min=0.0))
+    spring_mult = (
+        (1.0 - 0.5 * spring_boost) + 1.5 * spring_boost * env._vjump_flight_spring
+        if spring_boost > 0.0
+        else torch.ones_like(peak_score)
+    )
+    bonus = landed.float() * peak_score * spring_mult * comb_gate
 
     if torch.any(landed):
         env._vjump_last_peak_lift = torch.where(
             landed, env._vjump_peak_lift, env._vjump_last_peak_lift
         )
+
+    # Update grounded countermovement spring tracker (deep crouch + forward head-down nod).
+    head_info = _vjump_head_pitch_rad(env, asset)
+    if head_info is not None:
+        pitch_rad, _ = head_info
+        nod_err = pitch_rad - math.radians(crouch_head_target_deg)
+        head_nod_score = torch.exp(-torch.square(nod_err / math.radians(crouch_head_std_deg)))
+        crouch_mask = (~in_air) & (crouch_depth > 0.010) & settle_ok
+        if torch.any(crouch_mask):
+            env._vjump_last_crouch_pitch_deg = torch.mean(pitch_rad[crouch_mask]) * (
+                180.0 / math.pi
+            )
+    else:
+        head_nod_score = torch.ones(env.num_envs, device=env.device)
+
+    depth_score = torch.clamp(crouch_depth / crouch_ref_depth, min=0.0, max=1.0)
+    inst_spring = depth_score * (0.4 + 0.6 * head_nod_score)
+
+    grounded = ~in_air
+    env._vjump_ground_steps = torch.where(
+        grounded, env._vjump_ground_steps + 1, torch.zeros_like(env._vjump_ground_steps)
+    )
+    # Gentle decay after 0.60 s (30 steps) on the floor favors elastic rebound over pausing.
+    decay = torch.where(env._vjump_ground_steps > 30, 0.92, 1.0)
+    next_spring = torch.maximum(env._vjump_spring_load * decay, inst_spring)
+    env._vjump_spring_load = torch.where(grounded, next_spring, torch.zeros_like(next_spring))
+    env._vjump_crouch_depth = torch.where(
+        grounded,
+        torch.maximum(env._vjump_crouch_depth * decay, crouch_depth),
+        torch.zeros_like(crouch_depth),
+    )
 
     # Update per-flight peak tracker for currently airborne envs; clear landed/grounded envs.
     new_peak = in_air & (lift_m > env._vjump_peak_lift)
@@ -8877,7 +8956,76 @@ def vertical_jump_apex_bonus(
     env._vjump_in_flight = in_air & settle_ok
 
     env.extras["log"]["Metrics/vjump_peak_lift_m"] = torch.mean(env._vjump_last_peak_lift)
+    env.extras["log"]["Metrics/vjump_crouch_depth_m"] = torch.mean(env._vjump_last_crouch_depth)
+    env.extras["log"]["Metrics/vjump_head_pitch_crouch_deg"] = env._vjump_last_crouch_pitch_deg
     return bonus
+
+
+def vertical_jump_ascent_head_stretch(
+    env: ManagerBasedRlEnv,
+    min_vz: float = 0.15,
+    min_height: float = 0.105,
+    max_vz: float = 1.5,
+    target_pitch_deg: float = -18.0,
+    pitch_std_deg: float = 22.0,
+    xy_std: float = 0.0,
+    yaw_std: float = 0.0,
+    vel_std: float = 0.0,
+    yaw_vel_std: float = 0.0,
+    head_back_std: float = 0.15,
+    head_yaw_std: float = 0.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Kinetic-chain ascent reward: stretching the 280 g head smoothly UP during takeoff/ascent.
+
+    Active strictly while rising (``vz > min_vz`` and ``com_z > min_height``), rewarding
+    upward head pitch around ``-18°`` so the heavy head adds upward vertical impulse
+    instead of lagging passively downward during takeoff. Unfarmable while grounded/stationary.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    com_z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
+    )
+    vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+    g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
+    vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
+    yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
+    posture_gate = _vjump_posture_gate(
+        env,
+        asset,
+        head_back_std=head_back_std,
+        foot_tilt_std=0.0,
+        head_yaw_std=head_yaw_std,
+    )
+
+    settle_ok = env.episode_length_buf > 10
+    rising = (vz > min_vz) & (com_z > min_height) & settle_ok
+
+    head_info = _vjump_head_pitch_rad(env, asset)
+    if head_info is None:
+        return torch.zeros(env.num_envs, device=env.device)
+    pitch_rad, _ = head_info
+
+    if not hasattr(env, "_vjump_last_ascent_pitch_deg"):
+        env._vjump_last_ascent_pitch_deg = torch.tensor(0.0, device=env.device)
+    if torch.any(rising):
+        env._vjump_last_ascent_pitch_deg = torch.mean(pitch_rad[rising]) * (180.0 / math.pi)
+    env.extras["log"]["Metrics/vjump_head_pitch_ascent_deg"] = env._vjump_last_ascent_pitch_deg
+
+    pitch_err = pitch_rad - math.radians(target_pitch_deg)
+    pitch_score = torch.exp(-torch.square(pitch_err / math.radians(pitch_std_deg)))
+    return (
+        torch.clamp(vz, min=0.0, max=max_vz)
+        * rising.float()
+        * pitch_score
+        * upright_gate
+        * anchor_gate
+        * vel_gate
+        * yaw_vel_gate
+        * posture_gate
+    )
 
 
 def vertical_jump_feet_clearance(
