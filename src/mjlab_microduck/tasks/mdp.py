@@ -7952,7 +7952,7 @@ def both_feet_air_time(
         asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
     )
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
-    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.22)
     above_crouch_gate = (com_z > min_com_z).float()
 
     clamped_air = torch.clamp(min_air_time, min=0.0, max=threshold_max)
@@ -8412,21 +8412,18 @@ def _vjump_head_back_tilt(
     env: ManagerBasedRlEnv,
     asset: Entity,
     head_site_name: str = "head_imu",
-    max_back_deg: float = 40.0,
+    max_back_deg: float = 28.0,
     max_fwd_deg: float = 35.0,
-    max_neck_rad: float = 0.75,
+    max_neck_rad: float = 0.55,
 ) -> torch.Tensor:
-    """Compute signed head-pitch excursion outside Microduck's physics-verified window ``[-40°, +35°]``.
+    """Compute signed head-pitch excursion outside Microduck's clean window ``[-28°, +35°]``.
 
-    Verified on ``robot_walk.xml``: Microduck's 280 g head sits at +33.5 mm over the +34 mm
-    toe edge at HOME, so a balanced 3.6 cm deep flat-foot squat (``trunk_z = 7.9 cm``)
-    naturally pulls the neck slightly back (``-30°..-35°``, centering CoM at ``+7.3 mm``).
-    Also checks yaw-invariant total tilt ``acos(R[2,0])`` above ``40°`` so turning
-    ``head_yaw = 80°`` cannot hide pitch tilt inside roll:
-      - ``-40° .. +35°`` (CoM-balanced deep squat & takeoff swing): strictly ``0.0`` cost.
-      - ``< -40°`` (extreme backward arching, e.g. -90°): penalized linearly in radians.
-      - ``> +35°`` (face-to-feet pike folding, e.g. +130°): penalized linearly in radians.
-      - ``|dq_neck_pitch| > 0.75 rad`` (~43°): adds excess neck swing error.
+    Allows natural upward takeoff head stretch & light CoM balance (``-28°``) and
+    forward landing shock-absorption nod (``+35°``) at strictly ``0.0`` cost, while
+    blocking Run 16 Frame-6 skyward head-throwing (``-60°..-80°``) and face-to-feet
+    pike folding (``+130°``). Also checks yaw-invariant total tilt ``acos(R[2,0])``
+    above ``35°`` so sideways ``head_yaw`` cannot hide pitch tilt inside roll, and
+    caps ``|dq_neck_pitch| <= 0.55 rad`` (~31.5°).
     """
     head_info = _vjump_head_pitch_rad(env, asset, head_site_name=head_site_name)
     if head_info is None:
@@ -8690,7 +8687,7 @@ def vertical_jump_anchored_air_time(
         asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
     )
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
-    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.22)
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
@@ -8781,7 +8778,7 @@ def vertical_jump_anchored_height(
         asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
     )
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
-    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.22)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
@@ -8834,15 +8831,12 @@ def vertical_jump_apex_bonus(
 ) -> torch.Tensor:
     """One-shot peak-height bonus paid strictly on clean landing after two-foot flight.
 
-    Tracks per-env ``peak_lift`` during simultaneous two-foot flight and rewards
-    ``0.5 * norm + norm^2`` (where ``norm = (peak_lift - min_peak) / ref_peak``) on
-    the landing step, weighted by the geometric mean ``sqrt(peak_gate * landing_gate)``.
-    When ``spring_boost > 0`` (e.g. ``1.0``), multiplies the landing bonus by
-    ``(1 - 0.6*spring_boost) + 2.1*spring_boost * spring_load`` (0.4x -> 2.5x, a 6.25x
-    ratio) where ``spring_load`` is purely the elastic hip-knee-ankle crouch depth
-    (``clamp((stand_height - com_z) / 0.030, 0, 1)``) loaded right before takeoff —
-    no human-bias head-down forcing, letting Microduck balance its 280 g head freely
-    over its feet while staying 100% unfarmable (crouching without jumping pays 0.0).
+    Tracks per-env ``peak_lift`` during simultaneous two-foot flight and rewards a
+    steep cubic height curve ``norm^2 + 2.0 * norm^3`` (where ``norm = (peak_lift - min_peak) / ref_peak``)
+    on the landing step, weighted by ``sqrt(peak_gate * landing_gate)``. This gives a
+    11.6x–25x payoff for 4.5–5.5 cm jumps over 2.65 cm micro-hops without any
+    crouch-multiplier reward hack (keep ``spring_boost=0.0`` while still logging
+    ``Metrics/vjump_crouch_depth_m`` for biomechanics diagnostics).
     """
     from mjlab.sensor import ContactSensor
 
@@ -8860,7 +8854,7 @@ def vertical_jump_apex_bonus(
     crouch_depth = torch.clamp(stand_height - com_z, min=0.0, max=0.05)
 
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
-    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.22)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
@@ -8900,7 +8894,7 @@ def vertical_jump_apex_bonus(
 
     excess_peak = torch.clamp(env._vjump_peak_lift - min_peak, min=0.0, max=max_peak)
     norm_peak = excess_peak / ref_peak
-    peak_score = 0.5 * norm_peak + torch.square(norm_peak)
+    peak_score = torch.square(norm_peak) + 2.0 * torch.pow(norm_peak, 3)
     comb_gate = torch.sqrt(torch.clamp(env._vjump_peak_gate * step_gate, min=0.0))
     spring_mult = (
         (1.0 - 0.6 * spring_boost) + 2.1 * spring_boost * env._vjump_flight_spring
@@ -9069,7 +9063,7 @@ def vertical_jump_feet_clearance(
     clearance_score = norm_clearance + quad_scale * torch.square(norm_clearance)
 
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
-    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.22)
     above_crouch_gate = (com_z > min_com_z).float()
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
@@ -9120,7 +9114,7 @@ def vertical_jump_takeoff_velocity(
     )
     vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
-    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.22)
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)

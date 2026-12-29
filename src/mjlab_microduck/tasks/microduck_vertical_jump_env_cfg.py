@@ -32,30 +32,28 @@ Physics-grounded design (measured from ``robot_walk.xml`` + BAM M6 XL330):
     paired with ``base_xy_vel_penalty`` (-1 -> -8), ``foot_slip``, and bilateral
     symmetry. The 0.35 s EMA lets sagittal crouch/extension recoil cancel cleanly
     to ~0 (unlocking deep countermovement leaps) while crushing sustained drift.
-  - **Front-facing head aligned with Microduck's actual URDF CoM physics**:
+  - **Front-facing head aligned with clean vertical posture**:
     - Multiplicative ``head_yaw_std`` gate (OFF -> 0.60 -> 0.25 -> 0.12) +
       non-saturating L1+L2 ``off_axis_joint_cost`` (cap 8.0, -0.5 -> -2.8) +
       yaw-invariant tilt check keep the head straight forward (~2.5°).
-    - Measured on ``robot_walk.xml``: at HOME, CoM sits at +33.5 mm (0.5 mm inside
-      the +34 mm toe edge), so a deep 3.6 cm flat-foot squat (``trunk_z = 7.9 cm``)
-      physically requires pulling the 280 g head slightly back (-30°..-35°,
-      centering CoM at +7.3 mm). Pitch window ``[-40°, +35°]`` (``|dq_neck| <= 43°``)
-      and light ``head_pitch_vel`` (-0.015) let RL use Microduck's natural CoM-
-      balanced head swing without forcing human-like forward-crouch face-plants.
-  - **Pure deep-spring apex-dominant vertical jump rewards (anti-pogo-hop)**:
-    - One-shot spring-loaded ``jump_apex_bonus`` (0 -> 120 -> 400 -> 800 -> 1200,
-      ``min_peak`` 10 -> 15 mm, ``0.4x -> 2.5x`` pure crouch-depth multiplier)
-      dominates over per-step ``jump_height`` (capped at 24 in Stages 3-5),
-      ``air_time`` (tapers 10 -> 8 -> 5 -> 3 -> 2), and ``feet_clearance`` (0 -> 8),
-      making one deep 3 cm squat -> 5-7 cm leap earn 4-6x more than shallow 3 cm hops.
-  - **Simultaneous two-foot sync & anti-twist lock (100% observable, cliff-free)**:
-    - Instantaneous yaw-rate gate ``exp(-omega_z^2 / yaw_vel_std^2)`` (OFF in
-      Stages 1-2 -> 1.8 -> 1.2 -> 0.9 rad/s) + ``base_yaw_vel_penalty`` (capped
-      at 4.0, -0.2 -> -0.5 -> -1.0 -> -1.5) + EMA XY gate (OFF -> 0.45 -> 0.32
-      -> 0.22 m/s) keep jumps straight and in place without choking deep takeoffs.
-    - ``bilateral_leg_sync`` (capped at 2.0, -0.5 -> -1.5 -> -3.0 -> -4.5)
-      and ``single_foot_air`` (-0.5 -> -1.5 -> -3.5 -> -6.5 -> -10.0) enforce
-      simultaneous two-foot crouch, takeoff, and landing.
+    - Pitch window ``[-28°, +35°]`` (``|dq_neck| <= 31.5°``) and light
+      ``head_pitch_vel`` (-0.015) permit natural upward takeoff stretch and
+      landing shock absorption while blocking skyward head-throw hacks (-80°).
+  - **Pure cubic peak-height vertical jump rewards (zero crouch-multiplier hack)**:
+    - One-shot cubic ``jump_apex_bonus`` (``norm^2 + 2*norm^3``, ``spring_boost=0.0``,
+      0 -> 60 -> 120 -> 180 -> 250, ``min_peak`` 10 -> 15 mm) paired with dense
+      superlinear ``jump_height`` (16 -> 24 -> 32 -> 40 -> 48, ``quad_scale=3.0``,
+      ``min_lift`` 0 -> 20 mm) and takeoff upward velocity ``base_lin_vel_z`` (5.0
+      strictly above ``STAND_Z``) pay 11x–25x more for 4.5–5.5 cm jumps than 2.65 cm
+      micro-hops without triggering sparse-spike bang-bang thrashing.
+  - **Simultaneous two-foot sync & anti-twist lock with explosive-jump headroom**:
+    - Wider ``upright_gate`` (0.22) and balanced EMA XY (0.45 -> 0.35 -> 0.28 m/s),
+      yaw-rate (1.8 -> 1.4 -> 1.1 rad/s), head-pitch (0.80 -> 0.50 -> 0.35), and
+      sole-tilt (0.80 -> 0.60 -> 0.40) gates keep jumps straight and in place (~30 cm)
+      without multiplying away 60–75% of big-jump height rewards.
+    - ``bilateral_leg_sync`` (-0.5 -> -4.5) and ``single_foot_air`` (-0.5 -> -10.0)
+      enforce simultaneous two-foot takeoff and landing; light ``action_rate_l2``
+      (-0.005 -> -0.012) preserves low-kp BAM takeoff overshoot without jitter.
   - **5-stage discover-first curriculum (0 -> 8000 iter, zero reward cliffs)**:
       Stage 1 (0–1000):    Two-foot takeoff & continuous jumping discovery
       Stage 2 (1000–2200): Gentle front-facing posture, head-swing window & apex intro
@@ -356,8 +354,8 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Primary vertical-jump driver: steep superlinear (quad_scale=2.0) airborne trunk
-    # height lift above STAND_Z + min_lift (ramps 16 -> 22 -> 32 -> 46 -> 60).
+    # Primary dense vertical-jump driver: steep superlinear (quad_scale=3.0) airborne
+    # trunk lift above STAND_Z + min_lift (ramps 16 -> 24 -> 32 -> 40 -> 48).
     cfg.rewards["jump_height"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_anchored_height,
         weight=16.0,
@@ -367,7 +365,7 @@ def make_microduck_vertical_jump_env_cfg(
             "min_lift": 0.0,
             "ref_lift": 0.03,
             "max_lift": 0.12,
-            "quad_scale": 2.0,
+            "quad_scale": 3.0,
             "xy_std": 0.0,
             "yaw_std": 0.0,
             "vel_std": 0.0,
@@ -378,18 +376,18 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # One-shot pure-spring peak trunk lift bonus paid strictly on clean landing:
-    # combines pure deep crouch loading (0.4x->2.5x) with superlinear peak lift as #1 reward.
+    # One-shot pure cubic peak-height bonus paid strictly on clean landing:
+    # norm^2 + 2*norm^3 (spring_boost=0.0 -> zero crouch-multiplier reward hack).
     cfg.rewards["jump_apex_bonus"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_apex_bonus,
-        weight=0.0,  # Ramps: 0 -> 120 (Stage 2) -> 400 (Stage 3) -> 800 (Stage 4) -> 1200 (Stage 5)
+        weight=0.0,  # Ramps: 0 -> 60 (Stage 2) -> 120 (Stage 3) -> 180 (Stage 4) -> 250 (Stage 5)
         params={
             "sensor_name": feet_ground_cfg.name,
             "stand_height": STAND_Z,
             "min_peak": 0.010,
             "ref_peak": 0.03,
             "max_peak": 0.12,
-            "spring_boost": 1.0,
+            "spring_boost": 0.0,
             "xy_std": 0.0,
             "yaw_std": 0.0,
             "vel_std": 0.0,
@@ -423,13 +421,13 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Upward takeoff velocity bootstrap strictly above 0.112 m (just below HOME standing
-    # extension 0.114 m so grounded knee-bobbing earns strictly 0.0).
+    # Upward takeoff velocity impulse strictly above STAND_Z (0.115 m so grounded
+    # knee-bobbing earns strictly 0.0 while explosive push-off gets immediate dense signal).
     cfg.rewards["base_lin_vel_z"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_takeoff_velocity,
-        weight=3.0,
+        weight=5.0,
         params={
-            "min_height": 0.112,
+            "min_height": STAND_Z,
             "max_height": 0.22,
             "max_vz": 1.5,
             "xy_std": 0.0,
@@ -515,9 +513,9 @@ def make_microduck_vertical_jump_env_cfg(
     cfg.rewards["track_angular_velocity"].weight = 0.05
     cfg.rewards["track_angular_velocity"].params["std"] = math.sqrt(0.5)
 
-    # Action smoothness ramps gently (-0.008 -> -0.012 -> -0.018 -> -0.025) to keep
-    # deep crouches affordable while bounding Policy/mean_std and smoothing landings.
-    cfg.rewards["action_rate_l2"].weight = -0.008
+    # Action smoothness stays light (-0.005 -> -0.008 -> -0.010 -> -0.012) so low-kp
+    # BAM servos can deliver explosive takeoff overshoot without burning -10 on action_rate.
+    cfg.rewards["action_rate_l2"].weight = -0.005
 
     # Disable walking-specific swing-foot terms.
     cfg.rewards["foot_clearance"].weight = 0.0
@@ -894,17 +892,18 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Per-step airborne lift stays modest (16 -> 20 -> 22 -> 24) so deep-crouch apex
-    # bonus becomes the #1 reward rather than high-frequency shallow bouncing.
+    # Dense superlinear airborne lift (16 -> 24 -> 32 -> 40 -> 48, quad_scale=3.0,
+    # min_lift 0 -> 20 mm) gives smooth frame-by-frame upward gradient at high peaks.
     cfg.curriculum["jump_height_weight"] = CurriculumTermCfg(
         func=microduck_mdp.reward_weight,
         params={
             "reward_name": "jump_height",
             "weight_stages": [
                 {"step": 0,  "weight": 16.0},
-                {"step": s2, "weight": 20.0},
-                {"step": s3, "weight": 22.0},
-                {"step": s4, "weight": 24.0},
+                {"step": s2, "weight": 24.0},
+                {"step": s3, "weight": 32.0},
+                {"step": s4, "weight": 40.0},
+                {"step": s5, "weight": 48.0},
             ],
         },
     )
@@ -917,23 +916,24 @@ def make_microduck_vertical_jump_env_cfg(
                 {"step": 0,  "value": 0.000},
                 {"step": s2, "value": 0.008},
                 {"step": s3, "value": 0.012},
-                {"step": s4, "value": 0.014},
+                {"step": s4, "value": 0.016},
+                {"step": s5, "value": 0.020},
             ],
         },
     )
 
-    # #1 dominant vertical-jump driver: pure deep-crouch spring (0.4x -> 2.5x) multiplied
-    # by superlinear peak height on clean landing (0 -> 120 -> 400 -> 800 -> 1200).
+    # Pure cubic peak-height bonus on clean landing (0 -> 60 -> 120 -> 180 -> 250,
+    # spring_boost=0.0): huge 11x-25x premium for 4.5-5.5 cm leaps without spike thrashing.
     cfg.curriculum["jump_apex_bonus_weight"] = CurriculumTermCfg(
         func=microduck_mdp.reward_weight,
         params={
             "reward_name": "jump_apex_bonus",
             "weight_stages": [
                 {"step": 0,  "weight": 0.0},
-                {"step": s2, "weight": 120.0},
-                {"step": s3, "weight": 400.0},
-                {"step": s4, "weight": 800.0},
-                {"step": s5, "weight": 1200.0},
+                {"step": s2, "weight": 60.0},
+                {"step": s3, "weight": 120.0},
+                {"step": s4, "weight": 180.0},
+                {"step": s5, "weight": 250.0},
             ],
         },
     )
@@ -1074,8 +1074,8 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Multiplicative posture gates: physics-verified pitch window [-40°,+35°] + strict
-    # front-facing head_yaw/roll gate (OFF -> 0.60 -> 0.25 -> 0.12) + flat-sole gate.
+    # Multiplicative posture gates: clean pitch window [-28°,+35°] + strict
+    # front-facing head_yaw/roll gate (OFF -> 0.60 -> 0.25 -> 0.12) + toe-off headroom.
     _anchored_terms = (
         "air_time",
         "jump_height",
@@ -1092,8 +1092,8 @@ def make_microduck_vertical_jump_env_cfg(
             "stages": [
                 {"step": 0,  "value": 0.0},
                 {"step": s2, "value": 0.80},
-                {"step": s3, "value": 0.35},
-                {"step": s4, "value": 0.20},
+                {"step": s3, "value": 0.50},
+                {"step": s4, "value": 0.35},
             ],
         },
     )
@@ -1118,14 +1118,14 @@ def make_microduck_vertical_jump_env_cfg(
             "stages": [
                 {"step": 0,  "value": 0.0},
                 {"step": s2, "value": 0.80},
-                {"step": s3, "value": 0.45},
-                {"step": s4, "value": 0.25},
+                {"step": s3, "value": 0.60},
+                {"step": s4, "value": 0.40},
             ],
         },
     )
 
     # Multiplicative 100% observable 0.35 s EMA horizontal-velocity gate (OFF -> 0.45 ->
-    # 0.32 -> 0.22 m/s): holds in-place ~25-30 cm without choking deep countermovement leaps.
+    # 0.35 -> 0.28 m/s): holds in-place ~30 cm without choking explosive vertical leaps.
     cfg.curriculum["vel_gate_std"] = CurriculumTermCfg(
         func=microduck_mdp.vertical_jump_multi_param_curriculum,
         params={
@@ -1134,14 +1134,14 @@ def make_microduck_vertical_jump_env_cfg(
             "stages": [
                 {"step": 0,  "value": 0.0},
                 {"step": s3, "value": 0.45},
-                {"step": s4, "value": 0.32},
-                {"step": s5, "value": 0.22},
+                {"step": s4, "value": 0.35},
+                {"step": s5, "value": 0.28},
             ],
         },
     )
 
     # Multiplicative 100% observable instantaneous yaw-rate gate (OFF in Stages 1-2 ->
-    # 1.8 -> 1.2 -> 0.9 rad/s): eliminates twist spinning with headroom for peak leaps.
+    # 1.8 -> 1.4 -> 1.1 rad/s): eliminates twist spinning with headroom for peak leaps.
     cfg.curriculum["yaw_vel_gate_std"] = CurriculumTermCfg(
         func=microduck_mdp.vertical_jump_multi_param_curriculum,
         params={
@@ -1150,8 +1150,8 @@ def make_microduck_vertical_jump_env_cfg(
             "stages": [
                 {"step": 0,  "value": 0.0},
                 {"step": s3, "value": 1.8},
-                {"step": s4, "value": 1.2},
-                {"step": s5, "value": 0.9},
+                {"step": s4, "value": 1.4},
+                {"step": s5, "value": 1.1},
             ],
         },
     )
@@ -1203,10 +1203,10 @@ def make_microduck_vertical_jump_env_cfg(
         params={
             "reward_name": "action_rate_l2",
             "weight_stages": [
-                {"step": 0,  "weight": -0.008},
-                {"step": s2, "weight": -0.012},
-                {"step": s3, "weight": -0.016},
-                {"step": s4, "weight": -0.020},
+                {"step": 0,  "weight": -0.005},
+                {"step": s2, "weight": -0.008},
+                {"step": s3, "weight": -0.010},
+                {"step": s4, "weight": -0.012},
             ],
         },
     )
@@ -1256,13 +1256,13 @@ def make_microduck_vertical_jump_env_cfg(
         cfg.rewards["air_time"].weight = 2.0
         cfg.rewards["air_time"].params["threshold_min"] = 0.04
         cfg.rewards["air_time"].params["flat_bonus"] = 0.0
-        cfg.rewards["jump_height"].weight = 24.0
-        cfg.rewards["jump_height"].params["min_lift"] = 0.014
-        cfg.rewards["jump_apex_bonus"].weight = 1200.0
+        cfg.rewards["jump_height"].weight = 48.0
+        cfg.rewards["jump_height"].params["min_lift"] = 0.020
+        cfg.rewards["jump_apex_bonus"].weight = 250.0
         cfg.rewards["jump_apex_bonus"].params["min_peak"] = 0.015
         cfg.rewards["feet_clearance"].weight = 8.0
         cfg.rewards["feet_clearance"].params["min_clearance"] = 0.010
-        cfg.rewards["base_lin_vel_z"].weight = 3.0
+        cfg.rewards["base_lin_vel_z"].weight = 5.0
         cfg.rewards["single_foot_air"].weight = -10.0
         cfg.rewards["bilateral_leg_sync"].weight = -4.5
         cfg.rewards["off_axis_joint_cost"].weight = -2.8
@@ -1274,16 +1274,16 @@ def make_microduck_vertical_jump_env_cfg(
         cfg.rewards["base_xy_vel_penalty"].weight = -8.0
         cfg.rewards["termination_penalty"].weight = -400.0
         cfg.rewards["landing_impact"].weight = -0.12
-        cfg.rewards["action_rate_l2"].weight = -0.020
+        cfg.rewards["action_rate_l2"].weight = -0.012
         for _name in _anchored_terms:
             cfg.rewards[_name].params["xy_std"] = 0.0
             cfg.rewards[_name].params["yaw_std"] = 0.0
-            cfg.rewards[_name].params["vel_std"] = 0.22
-            cfg.rewards[_name].params["yaw_vel_std"] = 0.9
-            cfg.rewards[_name].params["head_back_std"] = 0.20
+            cfg.rewards[_name].params["vel_std"] = 0.28
+            cfg.rewards[_name].params["yaw_vel_std"] = 1.1
+            cfg.rewards[_name].params["head_back_std"] = 0.35
             cfg.rewards[_name].params["head_yaw_std"] = 0.12
         for _name in _aerial_terms:
-            cfg.rewards[_name].params["foot_tilt_std"] = 0.25
+            cfg.rewards[_name].params["foot_tilt_std"] = 0.40
         for _cur_name in (
             "air_time_weight",
             "air_time_threshold",

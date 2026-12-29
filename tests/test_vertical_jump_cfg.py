@@ -91,10 +91,10 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
     assert r["air_time"].weight >= 10.0
     assert r["jump_height"].weight >= 15.0
     assert r["jump_height"].weight > r["air_time"].weight
-    assert r["base_lin_vel_z"].weight >= 3.0
-    assert r["base_lin_vel_z"].params["min_height"] >= 0.112  # Blocks grounded knee-bobbing
+    assert r["base_lin_vel_z"].weight == 5.0
+    assert r["base_lin_vel_z"].params["min_height"] == STAND_Z  # Blocks grounded knee-bobbing
     assert r["self_collisions"].weight <= -8.0  # Blocks face-to-feet midair folding
-    assert r["action_rate_l2"].weight >= -0.01  # Keeps deep crouch affordable from step 0
+    assert r["action_rate_l2"].weight == -0.005  # Keeps explosive BAM takeoff affordable from step 0
 
     # Posture & velocity gates start OFF (0.0) in Stage 1 so early exploration is untaxed.
     for term_name in (
@@ -142,7 +142,7 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
         assert r[pos_name].weight > 0.0, pos_name
     assert r["feet_clearance"].weight == 0.0
     assert r["jump_apex_bonus"].weight == 0.0
-    assert r["jump_apex_bonus"].params["spring_boost"] == 1.0
+    assert r["jump_apex_bonus"].params["spring_boost"] == 0.0
 
     for cost_name in (
         "single_foot_air",
@@ -184,13 +184,14 @@ def test_vertical_jump_five_stage_curriculum_alignment():
 
     assert 0 < STAGE_2_ITER < STAGE_3_ITER < STAGE_4_ITER < STAGE_5_ITER
 
-    # Pure deep-spring apex dominance in Stages 1-5: jump_apex_bonus (0->1200) dominates
-    # over modest per-step jump_height (16->24), feet_clearance (0->8), & air_time (10->2).
+    # Pure cubic peak-height dominance in Stages 1-5: dense superlinear jump_height
+    # (16->48, quad_scale=3.0) + pure cubic jump_apex_bonus (0->250, spring_boost=0.0)
+    # dominate over feet_clearance (0->8) & tapering air_time (10->2).
     jh_stages = c["jump_height_weight"].params["weight_stages"]
     assert jh_stages[0]["weight"] == r["jump_height"].weight == 16.0
-    assert jh_stages[-1]["weight"] == 24.0
+    assert jh_stages[-1]["weight"] == 48.0
     assert jh_stages[-1]["weight"] > jh_stages[1]["weight"] > jh_stages[0]["weight"]
-    assert r["jump_height"].params["quad_scale"] == 2.0
+    assert r["jump_height"].params["quad_scale"] == 3.0
     assert r["air_time"].params["quad_scale"] == 1.0
     assert r["feet_clearance"].params["quad_scale"] == 1.0
 
@@ -199,12 +200,13 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         {"step": 0, "value": 0.0},
         {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.008},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.012},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.014},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.016},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.020},
     ]
 
     apex_stages = c["jump_apex_bonus_weight"].params["weight_stages"]
     assert apex_stages[0]["weight"] == r["jump_apex_bonus"].weight == 0.0
-    assert apex_stages[-1]["weight"] == 1200.0
+    assert apex_stages[-1]["weight"] == 250.0
     assert c["jump_apex_min_peak"].params["stages"] == [
         {"step": 0, "value": 0.010},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.015},
@@ -237,13 +239,13 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.010},
     ]
 
-    # Posture gates activate gently in Stage 2 and tighten in Stages 3-4
+    # Posture gates activate gently in Stage 2 and keep headroom for explosive leaps
     hb_stages = c["posture_head_back_std"].params["stages"]
     assert hb_stages == [
         {"step": 0, "value": 0.0},
         {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.80},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.35},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.20},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.50},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.35},
     ]
     hy_stages = c["posture_head_yaw_std"].params["stages"]
     assert hy_stages == [
@@ -252,23 +254,30 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.25},
         {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.12},
     ]
+    ft_stages = c["posture_foot_tilt_std"].params["stages"]
+    assert ft_stages == [
+        {"step": 0, "value": 0.0},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.80},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.60},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.40},
+    ]
 
-    # Observable 0.35 s EMA horizontal velocity gate activates in Stage 3 -> 0.22 m/s
+    # Observable 0.35 s EMA horizontal velocity gate activates in Stage 3 -> 0.28 m/s
     vg_stages = c["vel_gate_std"].params["stages"]
     assert vg_stages == [
         {"step": 0, "value": 0.0},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.45},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.32},
-        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.22},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.35},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.28},
     ]
 
-    # Observable instantaneous yaw-rate gate stays OFF in Stages 1-2, activates in Stage 3 -> 0.9 rad/s
+    # Observable instantaneous yaw-rate gate stays OFF in Stages 1-2, activates in Stage 3 -> 1.1 rad/s
     yvg_stages = c["yaw_vel_gate_std"].params["stages"]
     assert yvg_stages == [
         {"step": 0, "value": 0.0},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 1.8},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 1.2},
-        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.9},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 1.4},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 1.1},
     ]
 
     # POMDP guard: no unobservable anchor/drift curricula; in-place control is purely
@@ -312,7 +321,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert c["base_xy_vel_weight"].params["weight_stages"][-1]["weight"] == -8.0
     assert c["head_backtilt_weight"].params["weight_stages"][-1]["weight"] == -2.5
     assert c["foot_tilt_weight"].params["weight_stages"][-1]["weight"] == -3.5
-    assert c["action_rate_weight"].params["weight_stages"][-1]["weight"] == -0.020
+    assert c["action_rate_weight"].params["weight_stages"][-1]["weight"] == -0.012
     assert c["landing_impact_weight"].params["weight_stages"][-1]["weight"] == -0.12
     assert c["termination_penalty_weight"].params["weight_stages"][-1]["weight"] == -400.0
 
@@ -322,11 +331,12 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["air_time"].params["flat_bonus"] == 0.0
     assert play_cfg.rewards["air_time"].params["threshold_min"] == 0.04
     assert play_cfg.rewards["jump_height"].weight == jh_stages[-1]["weight"]
-    assert play_cfg.rewards["jump_height"].params["min_lift"] == 0.014
+    assert play_cfg.rewards["jump_height"].params["min_lift"] == 0.020
     assert play_cfg.rewards["jump_apex_bonus"].weight == apex_stages[-1]["weight"]
     assert play_cfg.rewards["jump_apex_bonus"].params["min_peak"] == 0.015
     assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
     assert play_cfg.rewards["feet_clearance"].params["min_clearance"] == 0.010
+    assert play_cfg.rewards["base_lin_vel_z"].weight == 5.0
     assert play_cfg.rewards["single_foot_air"].weight == -10.0
     assert play_cfg.rewards["bilateral_leg_sync"].weight == -4.5
     assert play_cfg.rewards["off_axis_joint_cost"].weight == -2.8
@@ -335,16 +345,16 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["head_backtilt"].weight == -2.5
     assert play_cfg.rewards["foot_tilt"].weight == -3.5
     assert play_cfg.rewards["head_pitch_vel"].weight == -0.015
-    assert play_cfg.rewards["action_rate_l2"].weight == -0.020
+    assert play_cfg.rewards["action_rate_l2"].weight == -0.012
     assert play_cfg.rewards["landing_impact"].weight == -0.12
     assert play_cfg.rewards["termination_penalty"].weight == -400.0
     assert play_cfg.rewards["air_time"].params["xy_std"] == 0.0
     assert play_cfg.rewards["air_time"].params["yaw_std"] == 0.0
-    assert play_cfg.rewards["air_time"].params["vel_std"] == 0.22
-    assert play_cfg.rewards["air_time"].params["yaw_vel_std"] == 0.9
-    assert play_cfg.rewards["air_time"].params["head_back_std"] == 0.20
+    assert play_cfg.rewards["air_time"].params["vel_std"] == 0.28
+    assert play_cfg.rewards["air_time"].params["yaw_vel_std"] == 1.1
+    assert play_cfg.rewards["air_time"].params["head_back_std"] == 0.35
     assert play_cfg.rewards["air_time"].params["head_yaw_std"] == 0.12
-    assert play_cfg.rewards["air_time"].params["foot_tilt_std"] == 0.25
+    assert play_cfg.rewards["air_time"].params["foot_tilt_std"] == 0.40
     assert play_cfg.events["reset_base"].params["pose_range"]["x"] == (0.0, 0.0)
     assert play_cfg.events["reset_base"].params["pose_range"]["y"] == (0.0, 0.0)
     assert play_cfg.events["reset_base"].params["pose_range"]["yaw"] == (0.0, 0.0)
@@ -951,8 +961,8 @@ def test_mdp_vertical_jump_apex_bonus_rewards_deep_leaps_on_landing():
         env, sensor_name="feet_ground_contact", stand_height=STAND_Z, min_peak=0.015, ref_peak=0.03
     )
     assert b3[2].item() == 0.0  # Below 1.5 cm cutoff -> strictly 0
-    assert b3[1].item() > 20.0 * b3[0].item()  # 6 cm jump earns >20x a 2 cm hop!
-    assert torch.isclose(b3[1], torch.tensor(0.5 * 1.5 + 1.5 * 1.5), atol=1e-5)
+    assert b3[1].item() > 200.0 * b3[0].item()  # Cubic 6 cm jump earns >200x a 2 cm hop!
+    assert torch.isclose(b3[1], torch.tensor(1.5 * 1.5 + 2.0 * (1.5**3)), atol=1e-5)
     assert "Metrics/vjump_peak_lift_m" in env.extras["log"]
     assert env.extras["log"]["Metrics/vjump_peak_lift_m"].item() > 0.025
 
@@ -971,16 +981,17 @@ def test_mdp_vertical_jump_apex_bonus_rewards_deep_leaps_on_landing():
 
 
 def test_mdp_kinetic_chain_spring_loading_and_ascent_head_stretch():
-    """Verify physics-aligned pure-spring loading: deep 3 cm crouch with Microduck's natural
-    CoM-balancing head-back (-35°) earns 0 while grounded, then multiplies landing apex bonus
-    by 6.25x (2.5x vs 0.4x) over stiff-legged hops, with zero penalty in [-40°, +35°]."""
-    head_back_35 = [math.cos(math.radians(-62.5)), 0.0, math.sin(math.radians(-62.5)), 0.0]
+    """Verify clean head window [-28°, +35°] blocks Run 16 Frame-6 skyward head-throw (-70°)
+    while keeping -25° upward stretch free, and verify spring_boost=0.0 gives pure peak-height
+    scoring (no crouch-multiplier hack) while still logging crouch depth."""
+    head_back_25 = [math.cos(math.radians(-57.5)), 0.0, math.sin(math.radians(-57.5)), 0.0]
+    head_sky_70 = [math.cos(math.radians(-80.0)), 0.0, math.sin(math.radians(-80.0)), 0.0]
     head_up_18 = [math.cos(math.radians(-54.0)), 0.0, math.sin(math.radians(-54.0)), 0.0]
     head_down_25 = [math.cos(math.radians(-32.5)), 0.0, math.sin(math.radians(-32.5)), 0.0]
     foot_flat = [1.0, 0.0, 0.0, 0.0]
 
-    # env 0: deep 3 cm crouch with CoM-balanced -35° head-back -> 5 cm peak
-    # env 1: stiff-legged zero crouch -> 5 cm peak
+    # env 0: -25° clean upward head stretch + 3 cm crouch -> 5 cm peak
+    # env 1: -70° skyward head-throw (Frame 6 hack) + 0 crouch -> 5 cm peak
     env = _make_mock_vjump_env(
         air_times=[(0.0, 0.0), (0.0, 0.0)],
         com_xyz=[(0.0, 0.0, STAND_Z - 0.030), (0.0, 0.0, STAND_Z)],
@@ -990,24 +1001,31 @@ def test_mdp_kinetic_chain_spring_loading_and_ascent_head_stretch():
     env.scene["robot"].site_name_to_id = {"left_foot": 0, "right_foot": 1, "head_imu": 2}
     env.scene["robot"].data.site_quat_w = torch.tensor(
         [
-            [foot_flat, foot_flat, head_back_35],
-            [foot_flat, foot_flat, head_down_25],
+            [foot_flat, foot_flat, head_back_25],
+            [foot_flat, foot_flat, head_sky_70],
         ],
         dtype=torch.float32,
     )
 
-    # -35° CoM-balancing head tilt during deep squat must incur strictly 0 head_backtilt cost!
-    assert torch.isclose(
-        microduck_mdp.vertical_jump_head_backtilt_cost(env)[0], torch.tensor(0.0), atol=1e-5
-    )
+    # -25° natural stretch is strictly free (0.0); -70° skyward head-throw is strongly penalized!
+    h_cost = microduck_mdp.vertical_jump_head_backtilt_cost(env)
+    assert torch.isclose(h_cost[0], torch.tensor(0.0), atol=1e-5)
+    assert h_cost[1].item() > 1.5
 
-    # Step 1 (grounded crouch): strictly 0 apex bonus (unfarmable while crouching!)
+    # With spring_boost=0.0 (Run 17 default), crouch depth is logged but adds ZERO multiplier hack.
+    env.scene["robot"].data.site_quat_w = torch.tensor(
+        [
+            [foot_flat, foot_flat, head_back_25],
+            [foot_flat, foot_flat, head_down_25],
+        ],
+        dtype=torch.float32,
+    )
     b_ground = microduck_mdp.vertical_jump_apex_bonus(
         env,
         sensor_name="feet_ground_contact",
         stand_height=STAND_Z,
         min_peak=0.015,
-        spring_boost=1.0,
+        spring_boost=0.0,
     )
     assert torch.allclose(b_ground, torch.zeros(2))
     assert torch.isclose(env._vjump_spring_load[0], torch.tensor(1.0), atol=1e-5)
@@ -1029,10 +1047,10 @@ def test_mdp_kinetic_chain_spring_loading_and_ascent_head_stretch():
         sensor_name="feet_ground_contact",
         stand_height=STAND_Z,
         min_peak=0.015,
-        spring_boost=1.0,
+        spring_boost=0.0,
     )
 
-    # Step 3 (clean landing): env 0 earns 6.25x env 1 (2.5x spring_mult vs 0.4x)!
+    # Step 3 (clean landing): equal 5 cm peak -> equal apex bonus (1.0x ratio, zero crouch hack!)
     env.scene["feet_ground_contact"].data.current_air_time[:] = 0.0
     env.scene["robot"].data.root_link_pos_w[:, 2] = STAND_Z
     env.scene["robot"].data.root_link_lin_vel_w[:, 2] = 0.0
@@ -1041,8 +1059,8 @@ def test_mdp_kinetic_chain_spring_loading_and_ascent_head_stretch():
         sensor_name="feet_ground_contact",
         stand_height=STAND_Z,
         min_peak=0.015,
-        spring_boost=1.0,
+        spring_boost=0.0,
     )
-    assert torch.isclose(b_land[0] / b_land[1], torch.tensor(6.25), atol=1e-3)
+    assert torch.isclose(b_land[0] / b_land[1], torch.tensor(1.0), atol=1e-4)
     assert "Metrics/vjump_crouch_depth_m" in env.extras["log"]
     assert "Metrics/vjump_head_pitch_crouch_deg" in env.extras["log"]
