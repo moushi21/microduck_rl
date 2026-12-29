@@ -8412,18 +8412,21 @@ def _vjump_head_back_tilt(
     env: ManagerBasedRlEnv,
     asset: Entity,
     head_site_name: str = "head_imu",
-    max_back_deg: float = 30.0,
+    max_back_deg: float = 40.0,
     max_fwd_deg: float = 35.0,
-    max_neck_rad: float = 0.65,
+    max_neck_rad: float = 0.75,
 ) -> torch.Tensor:
-    """Compute signed head-pitch excursion outside the natural countermovement window ``[-30°, +35°]``.
+    """Compute signed head-pitch excursion outside Microduck's physics-verified window ``[-40°, +35°]``.
 
-    Also checks yaw-invariant total tilt ``acos(R[2,0])`` above ``max_fwd_deg`` so turning
+    Verified on ``robot_walk.xml``: Microduck's 280 g head sits at +33.5 mm over the +34 mm
+    toe edge at HOME, so a balanced 3.6 cm deep flat-foot squat (``trunk_z = 7.9 cm``)
+    naturally pulls the neck slightly back (``-30°..-35°``, centering CoM at ``+7.3 mm``).
+    Also checks yaw-invariant total tilt ``acos(R[2,0])`` above ``40°`` so turning
     ``head_yaw = 80°`` cannot hide pitch tilt inside roll:
-      - ``-30° .. +35°`` (crouch forward nod -> takeoff upward stretch): strictly ``0.0`` cost.
-      - ``< -30°`` (backward arching, e.g. -90°): penalized linearly in radians.
+      - ``-40° .. +35°`` (CoM-balanced deep squat & takeoff swing): strictly ``0.0`` cost.
+      - ``< -40°`` (extreme backward arching, e.g. -90°): penalized linearly in radians.
       - ``> +35°`` (face-to-feet pike folding, e.g. +130°): penalized linearly in radians.
-      - ``|dq_neck_pitch| > 0.65 rad`` (~37°): adds excess neck swing error.
+      - ``|dq_neck_pitch| > 0.75 rad`` (~43°): adds excess neck swing error.
     """
     head_info = _vjump_head_pitch_rad(env, asset, head_site_name=head_site_name)
     if head_info is None:
@@ -8434,10 +8437,10 @@ def _vjump_head_back_tilt(
     fwd_err = torch.clamp(pitch_rad - math.radians(max_fwd_deg), min=0.0)
     # Yaw-invariant tilt excess prevents hiding excessive neck pitch via 80-deg head_yaw.
     total_tilt = torch.acos(torch.clamp(x_axis_z, min=-1.0, max=1.0))
-    tilt_excess = torch.clamp(total_tilt - math.radians(max_fwd_deg), min=0.0)
+    tilt_excess = torch.clamp(total_tilt - math.radians(max(max_back_deg, max_fwd_deg)), min=0.0)
     err = torch.maximum(back_err + fwd_err, tilt_excess)
 
-    # Guard excessive neck_pitch excursion (>37 deg from default) when joint data is available.
+    # Guard excessive neck_pitch excursion (>43 deg from default) when joint data is available.
     if hasattr(asset, "find_joints") and hasattr(asset.data, "joint_pos"):
         neck_id = getattr(env, "_vjump_neck_pitch_jid", None)
         if neck_id is None:
@@ -8820,8 +8823,6 @@ def vertical_jump_apex_bonus(
     max_peak: float = 0.12,
     spring_boost: float = 0.0,
     crouch_ref_depth: float = 0.030,
-    crouch_head_target_deg: float = 20.0,
-    crouch_head_std_deg: float = 25.0,
     xy_std: float = 0.0,
     yaw_std: float = 0.0,
     vel_std: float = 0.0,
@@ -8837,10 +8838,11 @@ def vertical_jump_apex_bonus(
     ``0.5 * norm + norm^2`` (where ``norm = (peak_lift - min_peak) / ref_peak``) on
     the landing step, weighted by the geometric mean ``sqrt(peak_gate * landing_gate)``.
     When ``spring_boost > 0`` (e.g. ``1.0``), multiplies the landing bonus by
-    ``(1 - 0.5*spring_boost) + 1.5*spring_boost * spring_load`` (0.5x -> 2.0x) where
-    ``spring_load`` measures the elastic hip-knee-ankle crouch depth (target 3 cm) and
-    forward head-down tuck (+20°) loaded right before takeoff — 100% unfarmable since
-    crouching without converting into a high landed jump pays strictly 0.0.
+    ``(1 - 0.6*spring_boost) + 2.1*spring_boost * spring_load`` (0.4x -> 2.5x, a 6.25x
+    ratio) where ``spring_load`` is purely the elastic hip-knee-ankle crouch depth
+    (``clamp((stand_height - com_z) / 0.030, 0, 1)``) loaded right before takeoff —
+    no human-bias head-down forcing, letting Microduck balance its 280 g head freely
+    over its feet while staying 100% unfarmable (crouching without jumping pays 0.0).
     """
     from mjlab.sensor import ContactSensor
 
@@ -8901,7 +8903,7 @@ def vertical_jump_apex_bonus(
     peak_score = 0.5 * norm_peak + torch.square(norm_peak)
     comb_gate = torch.sqrt(torch.clamp(env._vjump_peak_gate * step_gate, min=0.0))
     spring_mult = (
-        (1.0 - 0.5 * spring_boost) + 1.5 * spring_boost * env._vjump_flight_spring
+        (1.0 - 0.6 * spring_boost) + 2.1 * spring_boost * env._vjump_flight_spring
         if spring_boost > 0.0
         else torch.ones_like(peak_score)
     )
@@ -8912,22 +8914,18 @@ def vertical_jump_apex_bonus(
             landed, env._vjump_peak_lift, env._vjump_last_peak_lift
         )
 
-    # Update grounded countermovement spring tracker (deep crouch + forward head-down nod).
+    # Log emergent head pitch during deep crouches for biomechanics analysis (not forced).
     head_info = _vjump_head_pitch_rad(env, asset)
     if head_info is not None:
         pitch_rad, _ = head_info
-        nod_err = pitch_rad - math.radians(crouch_head_target_deg)
-        head_nod_score = torch.exp(-torch.square(nod_err / math.radians(crouch_head_std_deg)))
         crouch_mask = (~in_air) & (crouch_depth > 0.010) & settle_ok
         if torch.any(crouch_mask):
             env._vjump_last_crouch_pitch_deg = torch.mean(pitch_rad[crouch_mask]) * (
                 180.0 / math.pi
             )
-    else:
-        head_nod_score = torch.ones(env.num_envs, device=env.device)
 
-    depth_score = torch.clamp(crouch_depth / crouch_ref_depth, min=0.0, max=1.0)
-    inst_spring = depth_score * (0.4 + 0.6 * head_nod_score)
+    # Pure physics-aligned elastic crouch depth score (0 -> 1.0 over 0 -> 3.0 cm below STAND_Z).
+    inst_spring = torch.clamp(crouch_depth / crouch_ref_depth, min=0.0, max=1.0)
 
     grounded = ~in_air
     env._vjump_ground_steps = torch.where(
