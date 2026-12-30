@@ -326,7 +326,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert c["base_xy_vel_weight"].params["weight_stages"][-1]["weight"] == -8.0
     assert c["head_backtilt_weight"].params["weight_stages"][-1]["weight"] == -2.5
     assert c["foot_tilt_weight"].params["weight_stages"][-1]["weight"] == -3.5
-    assert c["action_rate_weight"].params["weight_stages"][-1]["weight"] == -0.055
+    assert c["action_rate_weight"].params["weight_stages"][-1]["weight"] == -0.038
     assert c["landing_impact_weight"].params["weight_stages"][-1]["weight"] == -0.12
     assert c["termination_penalty_weight"].params["weight_stages"][-1]["weight"] == -400.0
 
@@ -350,7 +350,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["head_backtilt"].weight == -2.5
     assert play_cfg.rewards["foot_tilt"].weight == -3.5
     assert play_cfg.rewards["head_pitch_vel"].weight == -0.015
-    assert play_cfg.rewards["action_rate_l2"].weight == -0.055
+    assert play_cfg.rewards["action_rate_l2"].weight == -0.038
     assert play_cfg.rewards["landing_impact"].weight == -0.12
     assert play_cfg.rewards["termination_penalty"].weight == -400.0
     assert play_cfg.rewards["air_time"].params["xy_std"] == 0.0
@@ -923,7 +923,15 @@ def test_mdp_anti_twist_yaw_gate_bilateral_sync_and_off_axis_lock():
     off_cost_40 = microduck_mdp.vertical_jump_off_axis_joint_cost(env)
     assert off_cost_40[1].item() < off_cost_80[1].item() - 1.0
     assert "Metrics/vjump_hip_yaw_deg" in env.extras["log"]
+    assert "Metrics/vjump_hip_roll_deg" in env.extras["log"]
     assert "Metrics/vjump_head_yaw_deg" in env.extras["log"]
+
+    # Outward 25-deg hip_roll splay (tilts soles onto inner edges) gets strongly penalized (>3.5)
+    robot.data.joint_pos[1, :] = 0.0
+    robot.data.joint_pos[1, [1, 10]] = torch.tensor([0.436, -0.436])
+    roll_cost = microduck_mdp.vertical_jump_off_axis_joint_cost(env)
+    assert roll_cost[1].item() > 3.5
+    assert env.extras["log"]["Metrics/vjump_hip_roll_deg"].item() > 10.0
 
     # Verify tight cap on yaw_vel (4.0) under extreme spin
     robot.data.root_link_ang_vel_w[1, 2] = 5.0

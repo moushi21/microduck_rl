@@ -8324,13 +8324,13 @@ def vertical_jump_off_axis_joint_cost(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0, capped at 8.0; pair with negative weight) locking off-axis yaw/roll joints.
+    """Cost (>= 0, capped at 10.0; pair with negative weight) locking off-axis yaw/roll joints.
 
-    Uses L1 + 0.5*L2 (``|dq| + 0.5 * dq^2``) across
-    ``(left_hip_yaw, right_hip_yaw, left_hip_roll, right_hip_roll, head_yaw, head_roll)``
-    with a high ceiling (8.0) so large excursions (e.g. 80° head_yaw + 26° hip_yaw ≈ 3.4)
-    never saturate into a zero-gradient flat cap while sagittal ``neck_pitch``/``head_pitch``
-    compliance stays completely free.
+    Uses L1 + 0.5*L2 (``|dq| + 0.5 * dq^2``) on ``hip_yaw``/``head_yaw``/``head_roll`` and
+    a 2.5x reinforced cost (``2.5 * (|dq| + 2.0 * dq^2)``) on ``left_hip_roll`` and
+    ``right_hip_roll`` so legs stay vertically aligned over flat soles (Microduck has no
+    ankle roll joint, so outward hip-roll splay tilts feet onto their inner edges and
+    wastes vertical push-off force) while sagittal pitch compliance stays completely free.
     """
     asset: Entity = env.scene[asset_cfg.name]
     jids = getattr(env, "_vjump_off_axis_jids", None)
@@ -8358,11 +8358,18 @@ def vertical_jump_off_axis_joint_cost(
         env.extras["log"]["Metrics/vjump_hip_yaw_deg"] = torch.mean(torch.abs(dq[:, :2])) * (
             180.0 / math.pi
         )
+        env.extras["log"]["Metrics/vjump_hip_roll_deg"] = torch.mean(torch.abs(dq[:, 2:4])) * (
+            180.0 / math.pi
+        )
         env.extras["log"]["Metrics/vjump_head_yaw_deg"] = torch.mean(torch.abs(dq[:, 4])) * (
             180.0 / math.pi
         )
     per_joint = torch.abs(dq) + 0.5 * torch.square(dq)
-    return torch.clamp(torch.sum(per_joint, dim=1), max=8.0)
+    if len(jids) >= 4:
+        roll_dq = dq[:, 2:4]
+        per_joint = per_joint.clone()
+        per_joint[:, 2:4] = 2.5 * (torch.abs(roll_dq) + 2.0 * torch.square(roll_dq))
+    return torch.clamp(torch.sum(per_joint, dim=1), max=10.0)
 
 
 def _vjump_head_yaw_err_sq(

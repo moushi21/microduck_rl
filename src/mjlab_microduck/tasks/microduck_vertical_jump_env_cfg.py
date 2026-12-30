@@ -56,15 +56,14 @@ Physics-grounded design (measured from ``robot_walk.xml`` + BAM M6 XL330):
       with ``upright_gate`` at 0.22 for explosive sagittal flex headroom.
     - ``bilateral_leg_sync`` (-0.5 -> -4.5) and ``single_foot_air`` (-0.5 -> -10.0)
       enforce simultaneous two-foot takeoff and landing; BAM-measured
-      ``action_rate_l2`` (-0.015 -> -0.025 -> -0.040 -> -0.055, matching Jump)
-      costs only ~-0.18 on a clean 3x-overdrive leap (``mean_da2 ≈ 3.2``) while
-      preventing 25 Hz jitter explosions and battery voltage sag.
-  - **5-stage discover-first curriculum (0 -> 8000 iter, zero reward cliffs)**:
-      Stage 1 (0–1000):    Two-foot takeoff & continuous jumping discovery
-      Stage 2 (1000–2200): Gentle front-facing posture, head-swing window & apex intro
-      Stage 3 (2200–3800): Observable EMA XY + yaw-rate gates + bilateral sync + apex push
-      Stage 4 (3800–5500): Deep-crouch height dominance (14 mm cutoff) + full ±5 mm CoM DR
-      Stage 5 (5500–8000): Pure in-place front-facing peak vertical height consolidation
+      ``action_rate_l2`` (-0.015 -> -0.025 -> -0.030 -> -0.038) keeps Policy/mean_std
+      clean (~0.20) while giving extra rebound explosiveness on flat-sole landings.
+  - **5-stage cliff-free curriculum (0 -> 12000 iter, zero reward cliffs)**:
+      Stage 1 (0–1000):    Upright two-foot vertical takeoff discovery (wide gates ON)
+      Stage 2 (1000–2200): Smooth front-facing posture, head-swing & apex refinement
+      Stage 3 (2200–3800): Observable EMA XY + yaw-rate lock + bilateral sync + clearance
+      Stage 4 (3800–5500): Tighter in-place vertical push + full ±5 mm CoM DR
+      Stage 5 (5500–12000): Extended peak height, flat-sole landing & in-place consolidation
 """
 
 import math
@@ -443,11 +442,11 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Asymmetric foot-air cost: scales with positive jump reward mass (+30/s) so
+    # Asymmetric foot-air cost: scales with positive jump reward mass so
     # staggered single-foot skipping cannot undercut simultaneous two-foot jumps.
     cfg.rewards["single_foot_air"] = RewardTermCfg(
         func=microduck_mdp.single_foot_air_cost,
-        weight=-0.5,  # Ramps: -0.5 -> -2.5 -> -5.0 -> -8.0 -> -10.0
+        weight=-0.5,  # Ramps: -0.5 -> -1.5 -> -3.5 -> -6.5 -> -10.0
         params={"sensor_name": feet_ground_cfg.name},
     )
 
@@ -468,40 +467,40 @@ def make_microduck_vertical_jump_env_cfg(
     # strictly ~0 on clean two-footed jumps, strongly blocks scissoring & single-leg kicks.
     cfg.rewards["bilateral_leg_sync"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_bilateral_leg_sync_cost,
-        weight=-0.5,  # Ramps: -0.5 -> -1.5 -> -3.0 -> -4.5 -> -5.0
+        weight=-0.5,  # Ramps: -0.5 -> -1.5 (S3) -> -3.0 (S4) -> -4.5 (S5)
     )
 
-    # Off-axis joint lock (hip_yaw, hip_roll, head_yaw, head_roll): eliminates hip V-splay
-    # and 90-deg sideways head turning while keeping sagittal neck/head pitch compliant.
+    # Off-axis joint lock (hip_yaw, 2.5x reinforced hip_roll, head_yaw, head_roll): eliminates
+    # outward hip-roll leg splay (keeping soles flat on landing) and sideways head turning.
     cfg.rewards["off_axis_joint_cost"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_off_axis_joint_cost,
-        weight=-0.5,  # Ramps: -0.5 -> -1.5 -> -3.0 -> -4.0 -> -5.0
+        weight=-0.5,  # Ramps: -0.5 -> -0.8 -> -1.5 -> -2.2 -> -2.8
     )
 
     # Downward-only landing impact cost: introduced in Stage 3 after jumping is established.
     cfg.rewards["landing_impact"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_landing_impact_cost,
-        weight=0.0,  # Ramps: 0 -> -0.10 (Stage 3) -> -0.25 (Stage 5)
+        weight=0.0,  # Ramps: 0 -> -0.08 (Stage 3) -> -0.12 (Stage 5)
         params={
             "sensor_name": feet_ground_cfg.name,
             "force_threshold": 22.0,
         },
     )
 
-    # Head pitch window [-8°, +18°] & deadzoned sole-tilt (>35°): gentle (-0.5) from
-    # step 0 (strictly 0 cost on clean upright jumps, prevents learning a 130° head-fold
-    # habit during Stage 1 that would otherwise cliff at Stage 2 entry).
+    # Head pitch window [-28°, +35°] & deadzoned sole-tilt (>35°): gentle (-0.5) from
+    # step 0 (strictly 0 cost on clean upright jumps, prevents skyward head-throwing
+    # and forward face-to-feet folding without creating Stage-2 cliffs).
     cfg.rewards["head_backtilt"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_head_backtilt_cost,
-        weight=-0.5,  # Ramps: -0.5 -> -1.5 (Stage 2) -> -2.5 (Stage 3+)
+        weight=-0.5,  # Ramps: -0.5 -> -1.0 (S2) -> -1.8 (S3) -> -2.5 (S4-5)
     )
     cfg.rewards["foot_tilt"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_foot_tilt_cost,
         weight=-0.5,  # Ramps: -0.5 -> -2.0 (Stage 2) -> -3.5 (Stage 3+)
     )
 
-    # Terminal fall/collapse/out-of-bounds/body-ground-touch penalty prevents kamikaze leaps
-    # without making takeoff exploration prohibitively risky.
+    # Terminal fall/collapse penalty prevents kamikaze leaps and suicide-reset exploits
+    # (-80 in Stage 1 -> -300 in Stage 2 -> -400 in Stages 3-5).
     cfg.rewards["termination_penalty"] = RewardTermCfg(
         func=mdp.is_terminated,
         weight=-80.0,
@@ -517,9 +516,8 @@ def make_microduck_vertical_jump_env_cfg(
     cfg.rewards["track_angular_velocity"].weight = 0.05
     cfg.rewards["track_angular_velocity"].params["std"] = math.sqrt(0.5)
 
-    # Action smoothness matched to Jump (-0.015 -> -0.025 -> -0.040 -> -0.055):
-    # costs only ~-0.18 on a clean 3x-overdrive leap (mean_da2 ≈ 3.2) while preventing
-    # 25 Hz jitter explosions and battery voltage sag.
+    # Action smoothness (-0.015 -> -0.025 -> -0.030 -> -0.038): keeps Policy/mean_std
+    # clean (~0.20) and blocks 25 Hz jitter while unlocking sharper rebound push-off.
     cfg.rewards["action_rate_l2"].weight = -0.015
 
     # Disable walking-specific swing-foot terms.
@@ -819,8 +817,8 @@ def make_microduck_vertical_jump_env_cfg(
         func=microduck_mdp.head_lateral_vel_l2,
         weight=0.0,  # Introduced in Stage 2: 0.0 -> -0.08
     )
-    # Progressive sagittal head/neck pitch velocity damping (hydraulic damper on head
-    # bobbing): OFF in Stage 1 -> -0.02 (Stage 2) -> -0.05 (Stage 3) -> -0.08 (Stage 4-5).
+    # Light sagittal head/neck pitch velocity damping (removes jitter without locking
+    # the neck): OFF in Stage 1 -> -0.005 (S2) -> -0.010 (S3) -> -0.015 (S4-5).
     cfg.rewards["head_pitch_vel"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_head_pitch_vel_cost,
         weight=0.0,
@@ -1214,8 +1212,8 @@ def make_microduck_vertical_jump_env_cfg(
             "weight_stages": [
                 {"step": 0,  "weight": -0.015},
                 {"step": s2, "weight": -0.025},
-                {"step": s3, "weight": -0.040},
-                {"step": s4, "weight": -0.055},
+                {"step": s3, "weight": -0.030},
+                {"step": s4, "weight": -0.038},
             ],
         },
     )
@@ -1283,7 +1281,7 @@ def make_microduck_vertical_jump_env_cfg(
         cfg.rewards["base_xy_vel_penalty"].weight = -8.0
         cfg.rewards["termination_penalty"].weight = -400.0
         cfg.rewards["landing_impact"].weight = -0.12
-        cfg.rewards["action_rate_l2"].weight = -0.055
+        cfg.rewards["action_rate_l2"].weight = -0.038
         for _name in _anchored_terms:
             cfg.rewards[_name].params["xy_std"] = 0.0
             cfg.rewards[_name].params["yaw_std"] = 0.0
