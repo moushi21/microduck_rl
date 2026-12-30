@@ -8832,11 +8832,11 @@ def vertical_jump_apex_bonus(
     """One-shot peak-height bonus paid strictly on clean landing after two-foot flight.
 
     Tracks per-env ``peak_lift`` during simultaneous two-foot flight and rewards a
-    steep cubic height curve ``norm^2 + 2.0 * norm^3`` (where ``norm = (peak_lift - min_peak) / ref_peak``)
-    on the landing step, weighted by ``sqrt(peak_gate * landing_gate)``. This gives a
-    11.6x–25x payoff for 4.5–5.5 cm jumps over 2.65 cm micro-hops without any
-    crouch-multiplier reward hack (keep ``spring_boost=0.0`` while still logging
-    ``Metrics/vjump_crouch_depth_m`` for biomechanics diagnostics).
+    smooth low-variance superlinear curve ``0.5 * norm + 2.0 * norm^2`` (where
+    ``norm = (peak_lift - min_peak) / ref_peak``) on the landing step, weighted by
+    ``sqrt(peak_gate * landing_gate)``. Avoids cubic-tail value-loss inflation and
+    Jensen-inequality policy-std expansion while preserving >10x payoff for deep
+    leaps over shallow hops (keep ``spring_boost=0.0`` while logging crouch depth).
     """
     from mjlab.sensor import ContactSensor
 
@@ -8894,7 +8894,7 @@ def vertical_jump_apex_bonus(
 
     excess_peak = torch.clamp(env._vjump_peak_lift - min_peak, min=0.0, max=max_peak)
     norm_peak = excess_peak / ref_peak
-    peak_score = torch.square(norm_peak) + 2.0 * torch.pow(norm_peak, 3)
+    peak_score = 0.5 * norm_peak + 2.0 * torch.square(norm_peak)
     comb_gate = torch.sqrt(torch.clamp(env._vjump_peak_gate * step_gate, min=0.0))
     spring_mult = (
         (1.0 - 0.6 * spring_boost) + 2.1 * spring_boost * env._vjump_flight_spring
