@@ -91,12 +91,13 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
     assert r["air_time"].weight >= 10.0
     assert r["jump_height"].weight >= 15.0
     assert r["jump_height"].weight > r["air_time"].weight
-    assert r["base_lin_vel_z"].weight == 5.0
+    assert r["base_lin_vel_z"].weight == 3.5
     assert r["base_lin_vel_z"].params["min_height"] == STAND_Z  # Blocks grounded knee-bobbing
     assert r["self_collisions"].weight <= -8.0  # Blocks face-to-feet midair folding
-    assert r["action_rate_l2"].weight == -0.005  # Keeps explosive BAM takeoff affordable from step 0
+    assert r["action_rate_l2"].weight == -0.015  # Bounds 25 Hz jitter while leaving clean leaps free
 
-    # Posture & velocity gates start OFF (0.0) in Stage 1 so early exploration is untaxed.
+    # Wide vertical-jump gates start ON at Step 0 (95%+ pass-through for true vertical
+    # jumps, suppressing forward rabbit-sprinting early to eliminate Step 1k/2.2k cliffs).
     for term_name in (
         "air_time",
         "jump_height",
@@ -106,12 +107,12 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
     ):
         assert r[term_name].params["xy_std"] == 0.0, term_name
         assert r[term_name].params["yaw_std"] == 0.0, term_name
-        assert r[term_name].params["vel_std"] == 0.0, term_name
-        assert r[term_name].params["yaw_vel_std"] == 0.0, term_name
-        assert r[term_name].params["head_back_std"] == 0.0, term_name
-        assert r[term_name].params["head_yaw_std"] == 0.0, term_name
+        assert r[term_name].params["vel_std"] == 0.75, term_name
+        assert r[term_name].params["yaw_vel_std"] == 2.5, term_name
+        assert r[term_name].params["head_back_std"] == 1.00, term_name
+        assert r[term_name].params["head_yaw_std"] == 0.80, term_name
     for term_name in ("air_time", "jump_height", "jump_apex_bonus", "feet_clearance"):
-        assert r[term_name].params["foot_tilt_std"] == 0.0, term_name
+        assert r[term_name].params["foot_tilt_std"] == 1.00, term_name
 
     assert r["air_time"].func is microduck_mdp.vertical_jump_anchored_air_time
     assert r["jump_height"].func is microduck_mdp.vertical_jump_anchored_height
@@ -141,7 +142,7 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
     ):
         assert r[pos_name].weight > 0.0, pos_name
     assert r["feet_clearance"].weight == 0.0
-    assert r["jump_apex_bonus"].weight == 0.0
+    assert r["jump_apex_bonus"].weight == 20.0
     assert r["jump_apex_bonus"].params["spring_boost"] == 0.0
 
     for cost_name in (
@@ -185,30 +186,31 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert 0 < STAGE_2_ITER < STAGE_3_ITER < STAGE_4_ITER < STAGE_5_ITER
 
     # Pure cubic peak-height dominance in Stages 1-5: dense superlinear jump_height
-    # (16->48, quad_scale=3.0) + pure cubic jump_apex_bonus (0->250, spring_boost=0.0)
+    # (16->44, quad_scale=2.0) + pure cubic jump_apex_bonus (20->240, spring_boost=0.0)
     # dominate over feet_clearance (0->8) & tapering air_time (10->2).
     jh_stages = c["jump_height_weight"].params["weight_stages"]
     assert jh_stages[0]["weight"] == r["jump_height"].weight == 16.0
-    assert jh_stages[-1]["weight"] == 48.0
+    assert jh_stages[-1]["weight"] == 44.0
     assert jh_stages[-1]["weight"] > jh_stages[1]["weight"] > jh_stages[0]["weight"]
-    assert r["jump_height"].params["quad_scale"] == 3.0
+    assert r["jump_height"].params["quad_scale"] == 2.0
     assert r["air_time"].params["quad_scale"] == 1.0
     assert r["feet_clearance"].params["quad_scale"] == 1.0
 
     ml_stages = c["jump_height_min_lift"].params["stages"]
     assert ml_stages == [
         {"step": 0, "value": 0.0},
-        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.008},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.012},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.016},
-        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.020},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.005},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.010},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.014},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.018},
     ]
 
     apex_stages = c["jump_apex_bonus_weight"].params["weight_stages"]
-    assert apex_stages[0]["weight"] == r["jump_apex_bonus"].weight == 0.0
-    assert apex_stages[-1]["weight"] == 250.0
+    assert apex_stages[0]["weight"] == r["jump_apex_bonus"].weight == 20.0
+    assert apex_stages[-1]["weight"] == 240.0
     assert c["jump_apex_min_peak"].params["stages"] == [
-        {"step": 0, "value": 0.010},
+        {"step": 0, "value": 0.008},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.012},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.015},
     ]
     assert "ascent_head_stretch_weight" not in c
@@ -224,8 +226,9 @@ def test_vertical_jump_five_stage_curriculum_alignment():
 
     fb_stages = c["air_time_flat_bonus"].params["stages"]
     assert fb_stages == [
-        {"step": 0, "value": 0.25},
-        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.0},
+        {"step": 0, "value": 0.20},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.05},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.0},
     ]
 
     fc_stages = c["feet_clearance_weight"].params["weight_stages"]
@@ -239,44 +242,46 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.010},
     ]
 
-    # Posture gates activate gently in Stage 2 and keep headroom for explosive leaps
+    # Posture gates start wide at Step 0 and tighten smoothly without Stage-1k/2.2k cliffs
     hb_stages = c["posture_head_back_std"].params["stages"]
     assert hb_stages == [
-        {"step": 0, "value": 0.0},
-        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.80},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.50},
+        {"step": 0, "value": 1.00},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.65},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.45},
         {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.35},
     ]
     hy_stages = c["posture_head_yaw_std"].params["stages"]
     assert hy_stages == [
-        {"step": 0, "value": 0.0},
-        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.60},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.25},
+        {"step": 0, "value": 0.80},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.45},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.22},
         {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.12},
     ]
     ft_stages = c["posture_foot_tilt_std"].params["stages"]
     assert ft_stages == [
-        {"step": 0, "value": 0.0},
-        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.80},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.60},
+        {"step": 0, "value": 1.00},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.70},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.50},
         {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.40},
     ]
 
-    # Observable 0.35 s EMA horizontal velocity gate activates in Stage 3 -> 0.28 m/s
+    # Observable 0.35 s EMA horizontal velocity gate starts wide at Step 0 -> 0.28 m/s
     vg_stages = c["vel_gate_std"].params["stages"]
     assert vg_stages == [
-        {"step": 0, "value": 0.0},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.45},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.35},
+        {"step": 0, "value": 0.75},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.55},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.42},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.34},
         {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.28},
     ]
 
-    # Observable instantaneous yaw-rate gate stays OFF in Stages 1-2, activates in Stage 3 -> 1.1 rad/s
+    # Observable instantaneous yaw-rate gate starts wide at Step 0 -> 1.1 rad/s
     yvg_stages = c["yaw_vel_gate_std"].params["stages"]
     assert yvg_stages == [
-        {"step": 0, "value": 0.0},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 1.8},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 1.4},
+        {"step": 0, "value": 2.5},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 2.0},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 1.6},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 1.3},
         {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 1.1},
     ]
 
@@ -321,7 +326,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert c["base_xy_vel_weight"].params["weight_stages"][-1]["weight"] == -8.0
     assert c["head_backtilt_weight"].params["weight_stages"][-1]["weight"] == -2.5
     assert c["foot_tilt_weight"].params["weight_stages"][-1]["weight"] == -3.5
-    assert c["action_rate_weight"].params["weight_stages"][-1]["weight"] == -0.012
+    assert c["action_rate_weight"].params["weight_stages"][-1]["weight"] == -0.055
     assert c["landing_impact_weight"].params["weight_stages"][-1]["weight"] == -0.12
     assert c["termination_penalty_weight"].params["weight_stages"][-1]["weight"] == -400.0
 
@@ -331,12 +336,12 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["air_time"].params["flat_bonus"] == 0.0
     assert play_cfg.rewards["air_time"].params["threshold_min"] == 0.04
     assert play_cfg.rewards["jump_height"].weight == jh_stages[-1]["weight"]
-    assert play_cfg.rewards["jump_height"].params["min_lift"] == 0.020
+    assert play_cfg.rewards["jump_height"].params["min_lift"] == 0.018
     assert play_cfg.rewards["jump_apex_bonus"].weight == apex_stages[-1]["weight"]
     assert play_cfg.rewards["jump_apex_bonus"].params["min_peak"] == 0.015
     assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
     assert play_cfg.rewards["feet_clearance"].params["min_clearance"] == 0.010
-    assert play_cfg.rewards["base_lin_vel_z"].weight == 5.0
+    assert play_cfg.rewards["base_lin_vel_z"].weight == 3.5
     assert play_cfg.rewards["single_foot_air"].weight == -10.0
     assert play_cfg.rewards["bilateral_leg_sync"].weight == -4.5
     assert play_cfg.rewards["off_axis_joint_cost"].weight == -2.8
@@ -345,7 +350,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["head_backtilt"].weight == -2.5
     assert play_cfg.rewards["foot_tilt"].weight == -3.5
     assert play_cfg.rewards["head_pitch_vel"].weight == -0.015
-    assert play_cfg.rewards["action_rate_l2"].weight == -0.012
+    assert play_cfg.rewards["action_rate_l2"].weight == -0.055
     assert play_cfg.rewards["landing_impact"].weight == -0.12
     assert play_cfg.rewards["termination_penalty"].weight == -400.0
     assert play_cfg.rewards["air_time"].params["xy_std"] == 0.0
