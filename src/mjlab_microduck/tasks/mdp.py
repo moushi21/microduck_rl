@@ -7952,7 +7952,7 @@ def both_feet_air_time(
         asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
     )
     g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
-    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.22)
+    upright_gate = torch.exp(-torch.sum(torch.square(g_b[:, :2]), dim=1) / 0.12)
     above_crouch_gate = (com_z > min_com_z).float()
 
     clamped_air = torch.clamp(min_air_time, min=0.0, max=threshold_max)
