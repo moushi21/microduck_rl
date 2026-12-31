@@ -39,14 +39,15 @@ Physics-grounded design (measured from ``robot_walk.xml`` + BAM M6 XL330):
     - Pitch window ``[-28°, +35°]`` (``|dq_neck| <= 31.5°``) and light
       ``head_pitch_vel`` (-0.015) permit natural upward takeoff stretch and
       landing shock absorption while blocking skyward head-throw hacks (-80°).
-  - **Low-variance dense + apex peak-height vertical jump rewards**:
+  - **Low-variance dense + apex + tuck-clearance vertical jump rewards**:
     - Dense superlinear ``jump_height`` (16 -> 26 -> 38 -> 52 -> 68, ``quad_scale=2.0``,
       ``min_lift`` 0 -> 6 -> 12 -> 18 -> 22 mm) + upward takeoff velocity
-      ``base_lin_vel_z`` (4.5 strictly above ``STAND_Z``) paired with smooth quadratic
+      ``base_lin_vel_z`` (4.5 strictly above ``STAND_Z``) + smooth quadratic
       one-shot ``jump_apex_bonus`` (``0.5*norm + 2*norm^2``, ``spring_boost=0.0``,
-      20 -> 50 -> 80 -> 110 -> 140, ``min_peak`` 8 -> 12 -> 15 mm) and tighter
-      ``entropy_coef=0.005`` keep Critic ``Loss/value`` low and ``Policy/mean_std``
-      converging cleanly so RL refines deep high leaps above 4 cm.
+      20 -> 50 -> 80 -> 110 -> 140, ``min_peak`` 8 -> 12 -> 15 mm) drive full
+      4+ cm trunk lift, while superlinear ``feet_clearance`` (0 -> 8 -> 16 -> 24,
+      ``quad_scale=2.0``, ``min_com_z = STAND_Z + 10 mm``) rewards clean bilateral
+      knee-tuck clearance (8–10 cm) strictly at the apex without trading off CoM lift.
   - **Cliff-free vertical discovery & BAM-matched smoothness from Step 0**:
     - Wide vertical-jump gates start ON at Step 0 (95%+ pass-through for true
       vertical jumps while suppressing 0.75 m/s rabbit-sprinting from iter 1) and
@@ -401,18 +402,19 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Secondary jump-rope clearance check: kept below jump_height so tucking feet under a
-    # low trunk can never out-earn true CoM lift (ramps 0 -> 4 -> 6 -> 8).
+    # Apex tuck-jump clearance: superlinear (quad_scale=2.0) bilateral foot lift
+    # gated strictly on trunk height >= STAND_Z + 10 mm (0.125 m) so knees can only
+    # tuck after genuine trunk takeoff (ramps 0 -> 8 -> 16 -> 24 in Stages 3-5).
     cfg.rewards["feet_clearance"] = RewardTermCfg(
         func=microduck_mdp.vertical_jump_feet_clearance,
         weight=0.0,
         params={
             "sensor_name": feet_ground_cfg.name,
-            "min_com_z": 0.105,
+            "min_com_z": STAND_Z + 0.010,
             "min_clearance": 0.0,
             "ref_clearance": 0.03,
             "max_clearance": 0.15,
-            "quad_scale": 1.0,
+            "quad_scale": 2.0,
             "xy_std": 0.0,
             "yaw_std": 0.0,
             "vel_std": 0.75,
@@ -954,16 +956,17 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Secondary two-foot clearance (capped at 8 so leg-tucking never beats CoM lift).
+    # Apex vertical tuck-jump clearance (0 -> 8 -> 16 -> 24, quad_scale=2.0, gated on
+    # trunk z > STAND_Z + 10 mm so tucking strictly compounds on top of full CoM lift).
     cfg.curriculum["feet_clearance_weight"] = CurriculumTermCfg(
         func=microduck_mdp.reward_weight,
         params={
             "reward_name": "feet_clearance",
             "weight_stages": [
                 {"step": 0,  "weight": 0.0},
-                {"step": s3, "weight": 4.0},
-                {"step": s4, "weight": 6.0},
-                {"step": s5, "weight": 8.0},
+                {"step": s3, "weight": 8.0},
+                {"step": s4, "weight": 16.0},
+                {"step": s5, "weight": 24.0},
             ],
         },
     )
@@ -974,7 +977,8 @@ def make_microduck_vertical_jump_env_cfg(
             "param_name": "min_clearance",
             "stages": [
                 {"step": 0,  "value": 0.000},
-                {"step": s3, "value": 0.010},
+                {"step": s3, "value": 0.015},
+                {"step": s4, "value": 0.020},
             ],
         },
     )
@@ -1267,8 +1271,8 @@ def make_microduck_vertical_jump_env_cfg(
         cfg.rewards["jump_height"].params["min_lift"] = 0.022
         cfg.rewards["jump_apex_bonus"].weight = 140.0
         cfg.rewards["jump_apex_bonus"].params["min_peak"] = 0.015
-        cfg.rewards["feet_clearance"].weight = 8.0
-        cfg.rewards["feet_clearance"].params["min_clearance"] = 0.010
+        cfg.rewards["feet_clearance"].weight = 24.0
+        cfg.rewards["feet_clearance"].params["min_clearance"] = 0.020
         cfg.rewards["base_lin_vel_z"].weight = 4.5
         cfg.rewards["single_foot_air"].weight = -10.0
         cfg.rewards["bilateral_leg_sync"].weight = -4.5

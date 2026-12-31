@@ -194,7 +194,8 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert jh_stages[-1]["weight"] > jh_stages[1]["weight"] > jh_stages[0]["weight"]
     assert r["jump_height"].params["quad_scale"] == 2.0
     assert r["air_time"].params["quad_scale"] == 1.0
-    assert r["feet_clearance"].params["quad_scale"] == 1.0
+    assert r["feet_clearance"].params["quad_scale"] == 2.0
+    assert r["feet_clearance"].params["min_com_z"] == pytest.approx(STAND_Z + 0.010)
 
     ml_stages = c["jump_height_min_lift"].params["stages"]
     assert ml_stages == [
@@ -233,13 +234,14 @@ def test_vertical_jump_five_stage_curriculum_alignment():
 
     fc_stages = c["feet_clearance_weight"].params["weight_stages"]
     assert fc_stages[0]["weight"] == r["feet_clearance"].weight == 0.0
-    assert fc_stages[-1]["weight"] == 8.0
+    assert fc_stages[-1]["weight"] == 24.0
     assert fc_stages[-1]["weight"] > fc_stages[1]["weight"] > 0.0
 
     mc_stages = c["feet_clearance_min_clearance"].params["stages"]
     assert mc_stages == [
         {"step": 0, "value": 0.0},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.010},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.015},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.020},
     ]
 
     # Posture gates start wide at Step 0 and tighten smoothly without Stage-1k/2.2k cliffs
@@ -340,7 +342,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["jump_apex_bonus"].weight == apex_stages[-1]["weight"]
     assert play_cfg.rewards["jump_apex_bonus"].params["min_peak"] == 0.015
     assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
-    assert play_cfg.rewards["feet_clearance"].params["min_clearance"] == 0.010
+    assert play_cfg.rewards["feet_clearance"].params["min_clearance"] == 0.020
     assert play_cfg.rewards["base_lin_vel_z"].weight == 4.5
     assert play_cfg.rewards["single_foot_air"].weight == -10.0
     assert play_cfg.rewards["bilateral_leg_sync"].weight == -4.5
