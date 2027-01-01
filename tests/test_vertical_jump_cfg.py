@@ -28,7 +28,6 @@ from mjlab_microduck.tasks.microduck_vertical_jump_env_cfg import (
     STAGE_3_ITER,
     STAGE_4_ITER,
     STAGE_5_ITER,
-    STAGE_6_ITER,
     STAND_Z,
     MicroduckVerticalJumpRlCfg,
     make_microduck_vertical_jump_env_cfg,
@@ -112,8 +111,10 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
         assert r[term_name].params["yaw_vel_std"] == 2.5, term_name
         assert r[term_name].params["head_back_std"] == 1.00, term_name
         assert r[term_name].params["head_yaw_std"] == 0.80, term_name
+        assert r[term_name].params["leg_sync_std"] == 1.50, term_name
         assert r[term_name].params["ready_min_s"] == 0.0, term_name
         assert r[term_name].params["ready_full_s"] == 0.0, term_name
+        assert r[term_name].params["crouch_full_m"] == 0.0, term_name
     for term_name in ("air_time", "jump_height", "jump_apex_bonus", "feet_clearance"):
         assert r[term_name].params["foot_tilt_std"] == 1.00, term_name
 
@@ -180,18 +181,18 @@ def test_vertical_jump_reward_signs_and_discover_first_stage1():
     assert r["foot_slip"].params["command_threshold"] < 0.0
 
 
-def test_vertical_jump_six_stage_curriculum_alignment():
-    """Curriculum stage-0 values match initial reward configs and progress cleanly across Stages 1-6."""
+def test_vertical_jump_five_stage_curriculum_alignment():
+    """Curriculum stage-0 values match initial reward configs and progress cleanly across Stages 1-5."""
     cfg = make_microduck_vertical_jump_env_cfg()
     c = cfg.curriculum
     r = cfg.rewards
 
-    assert 0 < STAGE_2_ITER < STAGE_3_ITER < STAGE_4_ITER < STAGE_5_ITER < STAGE_6_ITER
+    assert 0 < STAGE_2_ITER < STAGE_3_ITER < STAGE_4_ITER < STAGE_5_ITER
 
-    # Upright trunk-height focus across Stages 1-6:
-    # jump_height (16->75, quad_scale=2.0, min_lift 0->24 mm) + smooth quadratic
-    # jump_apex_bonus (20->200, min_peak 8->18 mm, spring_boost=0.0) dominate while
-    # feet_clearance stays modest (0->8, quad_scale=1.0) to preserve straight-legged form.
+    # Upright trunk-height focus across Stages 1-5:
+    # jump_height (16->75, quad_scale=2.0, min_lift 0->22 mm) + smooth quadratic
+    # jump_apex_bonus (20->180, min_peak 8->16 mm, spring_boost=0.0) dominate while
+    # feet_clearance stays modest (0->6, quad_scale=1.0) to preserve straight-legged form.
     jh_stages = c["jump_height_weight"].params["weight_stages"]
     assert jh_stages[0]["weight"] == r["jump_height"].weight == 16.0
     assert jh_stages[-1]["weight"] == 75.0
@@ -208,18 +209,17 @@ def test_vertical_jump_six_stage_curriculum_alignment():
         {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.006},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.012},
         {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.018},
-        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.021},
-        {"step": STAGE_6_ITER * NUM_STEPS_PER_ENV, "value": 0.024},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.022},
     ]
 
     apex_stages = c["jump_apex_bonus_weight"].params["weight_stages"]
     assert apex_stages[0]["weight"] == r["jump_apex_bonus"].weight == 20.0
-    assert apex_stages[-1]["weight"] == 200.0
+    assert apex_stages[-1]["weight"] == 180.0
     assert c["jump_apex_min_peak"].params["stages"] == [
         {"step": 0, "value": 0.008},
         {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.012},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.015},
-        {"step": STAGE_6_ITER * NUM_STEPS_PER_ENV, "value": 0.018},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.016},
     ]
     assert "ascent_head_stretch_weight" not in c
 
@@ -242,7 +242,7 @@ def test_vertical_jump_six_stage_curriculum_alignment():
 
     fc_stages = c["feet_clearance_weight"].params["weight_stages"]
     assert fc_stages[0]["weight"] == r["feet_clearance"].weight == 0.0
-    assert fc_stages[-1]["weight"] == 8.0
+    assert fc_stages[-1]["weight"] == 6.0
     assert fc_stages[-1]["weight"] > fc_stages[1]["weight"] > 0.0
 
     mc_stages = c["feet_clearance_min_clearance"].params["stages"]
@@ -252,32 +252,46 @@ def test_vertical_jump_six_stage_curriculum_alignment():
         {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.015},
     ]
 
-    # Anti-pogo linear stance-dwell gate progresses smoothly (+0.08 s per stage -> 0.50 s)
+    # Anti-pogo both-feet-grounded dwell gate (+0.04 s per stage -> 0.28 s) & bounded
+    # clean-crouch gate (0 -> 8 -> 14 -> 18 mm) & multiplicative leg_sync_std gate
     rmin_stages = c["ready_gate_min_s"].params["stages"]
     assert rmin_stages == [
         {"step": 0, "value": 0.00},
         {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.04},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.08},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.14},
-        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.20},
-        {"step": STAGE_6_ITER * NUM_STEPS_PER_ENV, "value": 0.26},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.10},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.12},
     ]
     rfull_stages = c["ready_gate_full_s"].params["stages"]
     assert rfull_stages == [
         {"step": 0, "value": 0.00},
-        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.18},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.26},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.34},
-        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.42},
-        {"step": STAGE_6_ITER * NUM_STEPS_PER_ENV, "value": 0.50},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.16},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.20},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.24},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.28},
     ]
-    assert set(c["ready_gate_full_s"].params["reward_names"]) == {
-        "air_time",
-        "jump_height",
-        "jump_apex_bonus",
-        "feet_clearance",
-        "base_lin_vel_z",
-    }
+    cfull_stages = c["crouch_gate_full_m"].params["stages"]
+    assert cfull_stages == [
+        {"step": 0, "value": 0.000},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.008},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.014},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.018},
+    ]
+    ls_stages = c["posture_leg_sync_std"].params["stages"]
+    assert ls_stages == [
+        {"step": 0, "value": 1.50},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.80},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.45},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.30},
+    ]
+    for cur_key in ("ready_gate_full_s", "crouch_gate_full_m", "posture_leg_sync_std"):
+        assert set(c[cur_key].params["reward_names"]) == {
+            "air_time",
+            "jump_height",
+            "jump_apex_bonus",
+            "feet_clearance",
+            "base_lin_vel_z",
+        }
 
     # Posture gates start wide at Step 0 and tighten smoothly without Stage-1k/2.2k cliffs
     hb_stages = c["posture_head_back_std"].params["stages"]
@@ -350,9 +364,9 @@ def test_vertical_jump_six_stage_curriculum_alignment():
         assert ws[0]["weight"] == r[rew_name].weight
         assert all(s["weight"] <= 0.0 for s in ws), cur_name
         assert ws[-1]["weight"] < ws[0]["weight"], cur_name
-    assert c["single_foot_air_weight"].params["weight_stages"][-1]["weight"] == -10.0
-    assert c["bilateral_leg_sync_weight"].params["weight_stages"][-1]["weight"] == -4.5
-    assert c["off_axis_joint_weight"].params["weight_stages"][-1]["weight"] == -2.8
+    assert c["single_foot_air_weight"].params["weight_stages"][-1]["weight"] == -6.0
+    assert c["bilateral_leg_sync_weight"].params["weight_stages"][-1]["weight"] == -2.5
+    assert c["off_axis_joint_weight"].params["weight_stages"][-1]["weight"] == -2.4
     assert c["base_yaw_vel_weight"].params["weight_stages"][-1]["weight"] == -1.5
     assert c["head_pitch_vel_weight"].params["weight_stages"] == [
         {"step": 0, "weight": 0.0},
@@ -364,31 +378,31 @@ def test_vertical_jump_six_stage_curriculum_alignment():
     assert c["head_backtilt_weight"].params["weight_stages"][-1]["weight"] == -2.5
     assert c["foot_tilt_weight"].params["weight_stages"][-1]["weight"] == -3.5
     assert c["action_rate_weight"].params["weight_stages"][-1]["weight"] == -0.038
-    assert c["landing_impact_weight"].params["weight_stages"][-1]["weight"] == -0.30
+    assert c["landing_impact_weight"].params["weight_stages"][-1]["weight"] == -0.25
     assert c["termination_penalty_weight"].params["weight_stages"][-1]["weight"] == -400.0
 
-    # Play mode evaluates directly at Stage 6 final targets
+    # Play mode evaluates directly at Stage 5 final targets
     play_cfg = make_microduck_vertical_jump_env_cfg(play=True)
     assert play_cfg.rewards["air_time"].weight == 2.0
     assert play_cfg.rewards["air_time"].params["flat_bonus"] == 0.0
     assert play_cfg.rewards["air_time"].params["threshold_min"] == 0.06
     assert play_cfg.rewards["jump_height"].weight == jh_stages[-1]["weight"]
-    assert play_cfg.rewards["jump_height"].params["min_lift"] == 0.024
+    assert play_cfg.rewards["jump_height"].params["min_lift"] == 0.022
     assert play_cfg.rewards["jump_apex_bonus"].weight == apex_stages[-1]["weight"]
-    assert play_cfg.rewards["jump_apex_bonus"].params["min_peak"] == 0.018
+    assert play_cfg.rewards["jump_apex_bonus"].params["min_peak"] == 0.016
     assert play_cfg.rewards["feet_clearance"].weight == fc_stages[-1]["weight"]
     assert play_cfg.rewards["feet_clearance"].params["min_clearance"] == 0.015
     assert play_cfg.rewards["base_lin_vel_z"].weight == 4.5
-    assert play_cfg.rewards["single_foot_air"].weight == -10.0
-    assert play_cfg.rewards["bilateral_leg_sync"].weight == -4.5
-    assert play_cfg.rewards["off_axis_joint_cost"].weight == -2.8
+    assert play_cfg.rewards["single_foot_air"].weight == -6.0
+    assert play_cfg.rewards["bilateral_leg_sync"].weight == -2.5
+    assert play_cfg.rewards["off_axis_joint_cost"].weight == -2.4
     assert play_cfg.rewards["base_yaw_vel_penalty"].weight == -1.5
     assert play_cfg.rewards["base_xy_vel_penalty"].weight == -8.0
     assert play_cfg.rewards["head_backtilt"].weight == -2.5
     assert play_cfg.rewards["foot_tilt"].weight == -3.5
     assert play_cfg.rewards["head_pitch_vel"].weight == -0.015
     assert play_cfg.rewards["action_rate_l2"].weight == -0.038
-    assert play_cfg.rewards["landing_impact"].weight == -0.30
+    assert play_cfg.rewards["landing_impact"].weight == -0.25
     assert play_cfg.rewards["termination_penalty"].weight == -400.0
     assert play_cfg.rewards["air_time"].params["xy_std"] == 0.0
     assert play_cfg.rewards["air_time"].params["yaw_std"] == 0.0
@@ -397,11 +411,13 @@ def test_vertical_jump_six_stage_curriculum_alignment():
     assert play_cfg.rewards["air_time"].params["head_back_std"] == 0.35
     assert play_cfg.rewards["air_time"].params["head_yaw_std"] == 0.12
     assert play_cfg.rewards["air_time"].params["foot_tilt_std"] == 0.40
-    assert play_cfg.rewards["air_time"].params["ready_min_s"] == 0.26
-    assert play_cfg.rewards["air_time"].params["ready_full_s"] == 0.50
-    assert play_cfg.rewards["jump_height"].params["ready_full_s"] == 0.50
-    assert play_cfg.rewards["jump_apex_bonus"].params["ready_full_s"] == 0.50
-    assert play_cfg.rewards["base_lin_vel_z"].params["ready_full_s"] == 0.50
+    assert play_cfg.rewards["air_time"].params["leg_sync_std"] == 0.30
+    assert play_cfg.rewards["air_time"].params["ready_min_s"] == 0.12
+    assert play_cfg.rewards["air_time"].params["ready_full_s"] == 0.28
+    assert play_cfg.rewards["air_time"].params["crouch_full_m"] == 0.018
+    assert play_cfg.rewards["jump_height"].params["ready_full_s"] == 0.28
+    assert play_cfg.rewards["jump_apex_bonus"].params["crouch_full_m"] == 0.018
+    assert play_cfg.rewards["base_lin_vel_z"].params["leg_sync_std"] == 0.30
     assert play_cfg.events["reset_base"].params["pose_range"]["x"] == (0.0, 0.0)
     assert play_cfg.events["reset_base"].params["pose_range"]["y"] == (0.0, 0.0)
     assert play_cfg.events["reset_base"].params["pose_range"]["yaw"] == (0.0, 0.0)
@@ -1122,105 +1138,168 @@ def test_mdp_kinetic_chain_spring_loading_and_ascent_head_stretch():
     assert "Metrics/vjump_head_pitch_crouch_deg" in env.extras["log"]
 
 
-def test_mdp_anti_pogo_stance_dwell_ready_gate():
-    """Stance-dwell readiness gate gives strictly 0.0 to rapid 0.18 s pogo bounces,
-    full 1.0 to calm 0.50 s countermovement jumps across ALL 5 jump rewards in lockstep
-    (including landing apex_bonus), logs vjump_ground_time_s/vjump_ready_gate, and
-    resets cleanly on episode reset."""
-    # env 0: rapid pogo (stays grounded only 9 steps = 0.18 s before takeoff -> 0.0!)
-    # env 1: calm countermovement (stays grounded 25 steps = 0.50 s before takeoff -> 1.0!)
+def test_mdp_anti_pogo_both_feet_skip_block_crouch_and_sync_gates():
+    """Verify all Run 23 anti-hack guarantees in lockstep across all 5 jump rewards:
+    1) Rapid 0.10 s stiff pogo earns strictly 0.0.
+    2) Alternating single-foot skip (>= 2 steps = 40 ms on 1 foot) wipes ground_steps &
+       clean_crouch_m to 0 -> strictly 0.0 (closes Run 22 single-foot skip loophole!).
+    3) 1-step (20 ms) liftoff stagger grace preserves 100% credit for symmetric two-foot jumps.
+    4) Clean 0.28 s both-feet 18 mm squat earns 1.0x vs stiff 0 mm hop's 0.25x crouch floor.
+    5) Fake crouch (tilted trunk > 20 deg) is NOT credited to clean_crouch_m.
+    6) Multiplicative leg_sync_std=0.30 crushes scissored midair legs by >95% while passing
+       symmetric legs at 100%."""
+    # env 0: rapid 0.10 s pogo (5 grounded steps -> < 0.12 s -> 0.0)
+    # env 1: single-foot skip (12 steps grounded, then 2 steps single-foot -> wiped to 0.0!)
+    # env 2: clean two-foot 0.28 s dwell + 18 mm upright crouch + 1-step liftoff grace -> 1.0!
+    # env 3: stiff 0.28 s dwell + 0 mm crouch (or tilted fake crouch) -> 0.25x crouch floor!
     env = _make_mock_vjump_env(
-        air_times=[(0.0, 0.0), (0.0, 0.0)],
-        com_xyz=[(0.0, 0.0, STAND_Z), (0.0, 0.0, STAND_Z)],
-        vz=[0.0, 0.0],
-        foot_z=[(0.0, 0.0), (0.0, 0.0)],
+        air_times=[(0.0, 0.0)] * 4,
+        com_xyz=[(0.0, 0.0, STAND_Z)] * 4,
+        vz=[0.0] * 4,
+        foot_z=[(0.0, 0.0)] * 4,
         ep_step=25,
     )
     foot_cfg = SimpleNamespace(name="robot", site_ids=[0, 1])
     env.common_step_counter = 0
 
-    # Simulate 25 grounded steps for env 1; env 0 bounces after 9 steps then stays grounded 9 steps
-    for step in range(1, 26):
+    for step in range(1, 16):
         env.common_step_counter = step
-        if step == 10:
-            # env 0 does a fast pogo hop at 0.18 s (9 grounded steps)
+        # Reset air times to both_grounded by default
+        env.scene["feet_ground_contact"].data.current_air_time[:] = 0.0
+        env.scene["robot"].data.root_link_pos_w[:, 2] = STAND_Z
+        env.scene["robot"].data.projected_gravity_b[:, :] = torch.tensor([0.0, 0.0, -1.0])
+
+        # env 2 does a clean 20 mm upright two-foot squat during steps 5..10
+        if 5 <= step <= 10:
+            env.scene["robot"].data.root_link_pos_w[2, 2] = STAND_Z - 0.020
+            # env 3 tries a FAKE crouch while pitched 30 deg forward (g_x = 0.5 -> g_xy^2=0.25 > 0.12)
+            env.scene["robot"].data.root_link_pos_w[3, 2] = STAND_Z - 0.025
+            env.scene["robot"].data.projected_gravity_b[3] = torch.tensor([0.5, 0.0, -0.866])
+
+        # env 0 jumps early at step 6 (5 grounded steps = 0.10 s < 0.12 s -> 0.0!)
+        if step == 6:
             env.scene["feet_ground_contact"].data.current_air_time[0] = torch.tensor([0.04, 0.04])
-            env.scene["robot"].data.root_link_pos_w[0, 2] = STAND_Z + 0.040
-            env.scene["robot"].data.root_link_lin_vel_w[0, 2] = 0.8
-            env.scene["robot"].data.site_pos_w[0, :, 2] = 0.055
-            # Call all 5 rewards on the same step — cadence state must update ONCE and stay synced!
-            jh_pogo = microduck_mdp.vertical_jump_anchored_height(
-                env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
+            env.scene["robot"].data.root_link_pos_w[0, 2] = STAND_Z + 0.045
+            jh0 = microduck_mdp.vertical_jump_anchored_height(
+                env, sensor_name="feet_ground_contact", ready_min_s=0.12, ready_full_s=0.28, crouch_full_m=0.018
             )
-            at_pogo = microduck_mdp.vertical_jump_anchored_air_time(
-                env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
-            )
-            fc_pogo = microduck_mdp.vertical_jump_feet_clearance(
-                env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50, asset_cfg=foot_cfg
-            )
-            vz_pogo = microduck_mdp.vertical_jump_takeoff_velocity(
-                env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
-            )
-            _ = microduck_mdp.vertical_jump_apex_bonus(
-                env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
-            )
-            assert jh_pogo[0].item() == 0.0
-            assert at_pogo[0].item() == 0.0
-            assert fc_pogo[0].item() == 0.0
-            assert vz_pogo[0].item() == 0.0
-        elif step == 11:
-            # env 0 lands -> apex bonus must ALSO be 0.0!
-            env.scene["feet_ground_contact"].data.current_air_time[0] = 0.0
-            env.scene["robot"].data.root_link_pos_w[0, 2] = STAND_Z
-            env.scene["robot"].data.root_link_lin_vel_w[0, 2] = 0.0
-            apex_pogo = microduck_mdp.vertical_jump_apex_bonus(
-                env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
-            )
-            assert apex_pogo[0].item() == 0.0
+            assert jh0[0].item() == 0.0
+        elif step in (13, 14):
+            # env 1 stands on 1 foot for 2 consecutive steps (40 ms skip -> wipes counters!)
+            env.scene["feet_ground_contact"].data.current_air_time[1] = torch.tensor([0.04, 0.0])
+            microduck_mdp._vjump_update_cadence_state(env, "feet_ground_contact")
+        elif step == 15:
+            # env 2 has 14 both_grounded steps (0.28 s) and 1-step liftoff stagger (20 ms grace!)
+            env.scene["feet_ground_contact"].data.current_air_time[2] = torch.tensor([0.02, 0.0])
+            microduck_mdp._vjump_update_cadence_state(env, "feet_ground_contact")
         else:
             microduck_mdp._vjump_update_cadence_state(env, "feet_ground_contact")
 
-    # Now step 26: env 1 has 25 grounded steps (0.50 s) and takes off cleanly!
-    env.common_step_counter = 26
-    env.scene["feet_ground_contact"].data.current_air_time[1] = torch.tensor([0.08, 0.08])
-    env.scene["robot"].data.root_link_pos_w[1, 2] = STAND_Z + 0.050
-    env.scene["robot"].data.root_link_lin_vel_w[1, 2] = 0.9
-    env.scene["robot"].data.site_pos_w[1, :, 2] = 0.065
+    # Step 16: env 1 (after single-foot skip), env 2 (after 1-step grace + 20 mm clean crouch),
+    # and env 3 (after 0.28 s + fake tilted crouch) all launch cleanly to +5.0 cm!
+    env.common_step_counter = 16
+    env.scene["feet_ground_contact"].data.current_air_time[1:] = torch.tensor([0.08, 0.08])
+    env.scene["robot"].data.root_link_pos_w[1:, 2] = STAND_Z + 0.050
+    env.scene["robot"].data.root_link_lin_vel_w[1:, 2] = 0.9
+    env.scene["robot"].data.site_pos_w[1:, :, 2] = 0.065
+    env.scene["robot"].data.projected_gravity_b[:, :] = torch.tensor([0.0, 0.0, -1.0])
 
-    jh_calm = microduck_mdp.vertical_jump_anchored_height(
-        env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
+    jh = microduck_mdp.vertical_jump_anchored_height(
+        env,
+        sensor_name="feet_ground_contact",
+        ready_min_s=0.12,
+        ready_full_s=0.28,
+        crouch_full_m=0.018,
+        leg_sync_std=0.30,
     )
-    at_calm = microduck_mdp.vertical_jump_anchored_air_time(
-        env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
+    at = microduck_mdp.vertical_jump_anchored_air_time(
+        env,
+        sensor_name="feet_ground_contact",
+        ready_min_s=0.12,
+        ready_full_s=0.28,
+        crouch_full_m=0.018,
+        leg_sync_std=0.30,
     )
-    fc_calm = microduck_mdp.vertical_jump_feet_clearance(
-        env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50, asset_cfg=foot_cfg
+    fc = microduck_mdp.vertical_jump_feet_clearance(
+        env,
+        sensor_name="feet_ground_contact",
+        ready_min_s=0.12,
+        ready_full_s=0.28,
+        crouch_full_m=0.018,
+        leg_sync_std=0.30,
+        asset_cfg=foot_cfg,
     )
-    vz_calm = microduck_mdp.vertical_jump_takeoff_velocity(
-        env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
+    vz = microduck_mdp.vertical_jump_takeoff_velocity(
+        env,
+        sensor_name="feet_ground_contact",
+        ready_min_s=0.12,
+        ready_full_s=0.28,
+        crouch_full_m=0.018,
+        leg_sync_std=0.30,
     )
     _ = microduck_mdp.vertical_jump_apex_bonus(
-        env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
+        env,
+        sensor_name="feet_ground_contact",
+        ready_min_s=0.12,
+        ready_full_s=0.28,
+        crouch_full_m=0.018,
+        leg_sync_std=0.30,
     )
-    assert jh_calm[1].item() > 2.5
-    assert at_calm[1].item() > 1.0
-    assert fc_calm[1].item() > 2.5
-    assert vz_calm[1].item() > 0.8
-    assert torch.isclose(env._vjump_flight_ground_s[1], torch.tensor(0.50), atol=1e-5)
-    assert "Metrics/vjump_ground_time_s" in env.extras["log"]
-    assert "Metrics/vjump_ready_gate" in env.extras["log"]
 
-    # Step 27: env 1 lands -> full 1.0x apex bonus fires!
-    env.common_step_counter = 27
-    env.scene["feet_ground_contact"].data.current_air_time[1] = 0.0
-    env.scene["robot"].data.root_link_pos_w[1, 2] = STAND_Z
-    apex_calm = microduck_mdp.vertical_jump_apex_bonus(
-        env, sensor_name="feet_ground_contact", ready_min_s=0.26, ready_full_s=0.50
+    # env 1 (alternating single-foot skip) is strictly 0.0 across all rewards!
+    assert jh[1].item() == 0.0
+    assert at[1].item() == 0.0
+    assert fc[1].item() == 0.0
+    assert vz[1].item() == 0.0
+    # env 2 (clean 0.28 s + 20 mm squat + 1-step liftoff grace) earns 100% (4x env 3's 0.25 floor!)
+    assert jh[2].item() > 2.5
+    assert torch.isclose(jh[3] / jh[2], torch.tensor(0.25), atol=1e-4)
+    assert torch.isclose(env._vjump_flight_ground_s[2], torch.tensor(0.28), atol=1e-5)
+    assert torch.isclose(env._vjump_flight_crouch_m[2], torch.tensor(0.020), atol=1e-5)
+    assert env._vjump_flight_crouch_m[3].item() == 0.0  # Tilted fake crouch was NOT credited!
+    for m_key in (
+        "Metrics/vjump_ground_time_s",
+        "Metrics/vjump_clean_crouch_m",
+        "Metrics/vjump_ready_gate",
+        "Metrics/vjump_crouch_gate",
+    ):
+        assert m_key in env.extras["log"], m_key
+
+    # Midair scissoring check: 10 cm foot height mismatch -> exp(-1.0 / 0.30) = 0.036 (<5%!)
+    env.scene["robot"].data.site_pos_w[2, 0, 2] = 0.115
+    env.scene["robot"].data.site_pos_w[2, 1, 2] = 0.015
+    jh_scissor = microduck_mdp.vertical_jump_anchored_height(
+        env,
+        sensor_name="feet_ground_contact",
+        ready_min_s=0.12,
+        ready_full_s=0.28,
+        crouch_full_m=0.018,
+        leg_sync_std=0.30,
     )
-    assert apex_calm[1].item() > 3.5
+    assert jh_scissor[2].item() < 0.05 * jh[2].item()
 
-    # Reset clears cadence state cleanly
-    microduck_mdp.record_vertical_jump_anchor(env, env_ids=torch.tensor([0, 1]))
+    # Step 17: restore symmetric feet & land -> env 2 earns full apex bonus, env 1 earns 0.0!
+    env.common_step_counter = 17
+    env.scene["robot"].data.site_pos_w[2, :, 2] = 0.0
+    env.scene["feet_ground_contact"].data.current_air_time[:] = 0.0
+    env.scene["robot"].data.root_link_pos_w[:, 2] = STAND_Z
+    apex = microduck_mdp.vertical_jump_apex_bonus(
+        env,
+        sensor_name="feet_ground_contact",
+        ready_min_s=0.12,
+        ready_full_s=0.28,
+        crouch_full_m=0.018,
+        leg_sync_std=0.30,
+    )
+    assert apex[1].item() == 0.0
+    assert apex[2].item() > 3.5
+    assert torch.isclose(apex[3] / apex[2], torch.tensor(0.25), atol=1e-4)
+
+    # Reset clears all cadence & crouch buffers cleanly
+    microduck_mdp.record_vertical_jump_anchor(env, env_ids=torch.tensor([0, 1, 2, 3]))
     assert not env._vjump_cadence_in_air.any()
     assert torch.all(env._vjump_cadence_ground_steps == 0)
-    assert torch.allclose(env._vjump_flight_ground_s, torch.zeros(2))
+    assert torch.all(env._vjump_cadence_single_foot_steps == 0)
+    assert torch.allclose(env._vjump_cadence_clean_crouch_m, torch.zeros(4))
+    assert torch.allclose(env._vjump_flight_ground_s, torch.zeros(4))
+    assert torch.allclose(env._vjump_flight_crouch_m, torch.zeros(4))

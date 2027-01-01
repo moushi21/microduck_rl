@@ -8125,8 +8125,12 @@ def record_vertical_jump_anchor(
     if hasattr(env, "_vjump_cadence_in_air") and env._vjump_cadence_in_air.shape[0] == env.num_envs:
         env._vjump_cadence_in_air[env_ids] = False
         env._vjump_cadence_ground_steps[env_ids] = 0
+        env._vjump_cadence_single_foot_steps[env_ids] = 0
+        env._vjump_cadence_clean_crouch_m[env_ids] = 0.0
         env._vjump_flight_ground_s[env_ids] = 0.0
+        env._vjump_flight_crouch_m[env_ids] = 0.0
         env._vjump_last_flight_ground_s[env_ids] = 0.0
+        env._vjump_last_flight_crouch_m[env_ids] = 0.0
 
 
 def _get_vjump_anchor(
@@ -8241,13 +8245,18 @@ def _vjump_vel_gate(
 def _vjump_update_cadence_state(
     env: ManagerBasedRlEnv,
     sensor_name: str,
+    asset: Entity | None = None,
+    stand_height: float = 0.115,
 ) -> None:
-    """Update once-per-step stance-dwell tracker shared across all vertical-jump rewards.
+    """Update once-per-step two-foot stance-dwell & clean-crouch tracker across all jump rewards.
 
-    Tracks consecutive grounded steps (``~both_in_air``) before takeoff and snapshots
-    ``flight_ground_s = ground_steps * step_dt`` on the takeoff transition so every
-    aerial reward (and landing apex bonus) sees the exact same pre-takeoff stance time
-    regardless of RewardManager evaluation order.
+    Strictly counts ONLY simultaneous BOTH-FEET-GROUNDED steps (``max(air_L, air_R) == 0``).
+    Allows a 1-step (20 ms) liftoff stagger grace without incrementing so symmetric two-foot
+    takeoffs under CoM DR / Backlash keep full credit, while >= 2 consecutive single-foot
+    steps (>= 40 ms, i.e. alternating single-foot skipping) immediately wipe both
+    ``ground_steps`` and ``clean_crouch_m`` to zero. Clean crouch depth is credited strictly
+    while both feet are planted, trunk is upright, legs are bilaterally symmetric, and head
+    pitch is within the clean window (preventing fake head-throw / single-leg crouches).
     """
     from mjlab.sensor import ContactSensor
 
@@ -8261,8 +8270,14 @@ def _vjump_update_cadence_state(
         env._vjump_cadence_ground_steps = torch.zeros(
             env.num_envs, dtype=torch.long, device=env.device
         )
+        env._vjump_cadence_single_foot_steps = torch.zeros(
+            env.num_envs, dtype=torch.long, device=env.device
+        )
+        env._vjump_cadence_clean_crouch_m = torch.zeros(env.num_envs, device=env.device)
         env._vjump_flight_ground_s = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_flight_crouch_m = torch.zeros(env.num_envs, device=env.device)
         env._vjump_last_flight_ground_s = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_last_flight_crouch_m = torch.zeros(env.num_envs, device=env.device)
         env._vjump_cadence_step = -1
 
     cur_step = int(env.common_step_counter) if hasattr(env, "common_step_counter") else None
@@ -8273,32 +8288,79 @@ def _vjump_update_cadence_state(
     current_air_time = sensor.data.current_air_time
     if current_air_time is None:
         return
-    in_air = torch.min(current_air_time, dim=1).values > 0.0
+    both_in_air = torch.min(current_air_time, dim=1).values > 0.0
+    both_grounded = torch.max(current_air_time, dim=1).values == 0.0
+    single_foot = (~both_grounded) & (~both_in_air)
     settle_ok = env.episode_length_buf > 12
-    took_off = (~env._vjump_cadence_in_air) & in_air & settle_ok
+    took_off = (~env._vjump_cadence_in_air) & both_in_air & settle_ok
 
     step_dt = float(getattr(env, "step_dt", 0.02))
     ground_s = env._vjump_cadence_ground_steps.float() * step_dt
     env._vjump_flight_ground_s = torch.where(
         took_off, ground_s, env._vjump_flight_ground_s
     )
+    env._vjump_flight_crouch_m = torch.where(
+        took_off, env._vjump_cadence_clean_crouch_m, env._vjump_flight_crouch_m
+    )
     if torch.any(took_off):
         env._vjump_last_flight_ground_s = torch.where(
             took_off, ground_s, env._vjump_last_flight_ground_s
         )
+        env._vjump_last_flight_crouch_m = torch.where(
+            took_off, env._vjump_cadence_clean_crouch_m, env._vjump_last_flight_crouch_m
+        )
 
-    grounded = ~in_air
-    env._vjump_cadence_ground_steps = torch.where(
-        grounded,
-        env._vjump_cadence_ground_steps + 1,
-        torch.zeros_like(env._vjump_cadence_ground_steps),
+    # Measure clean upright symmetric two-foot crouch depth (unexploitable by head-arch/skip).
+    if asset is None:
+        asset = env.scene["robot"]
+    com_z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
     )
-    env._vjump_cadence_in_air = in_air & settle_ok
+    crouch_m = torch.clamp(stand_height - com_z, min=0.0, max=0.05)
+    g_b = torch.nan_to_num(asset.data.projected_gravity_b, nan=0.0)
+    upright_ok = torch.sum(torch.square(g_b[:, :2]), dim=1) < 0.12  # ~20 deg trunk tilt max
+    sync_err = _vjump_leg_sync_err(env, asset)
+    sync_ok = sync_err < 0.35
+    head_err = _vjump_head_back_tilt(env, asset)
+    head_ok = head_err < 0.10
+    clean_crouch_ok = both_grounded & upright_ok & sync_ok & head_ok
+    inst_clean_crouch = torch.where(clean_crouch_ok, crouch_m, torch.zeros_like(crouch_m))
+
+    next_single = torch.where(
+        single_foot,
+        env._vjump_cadence_single_foot_steps + 1,
+        torch.zeros_like(env._vjump_cadence_single_foot_steps),
+    )
+    # 1-step (20 ms) liftoff stagger grace; >= 2 steps (40 ms+) single-foot skips reset to 0!
+    single_grace = single_foot & (next_single < 2)
+    env._vjump_cadence_ground_steps = torch.where(
+        both_grounded,
+        env._vjump_cadence_ground_steps + 1,
+        torch.where(
+            single_grace,
+            env._vjump_cadence_ground_steps,
+            torch.zeros_like(env._vjump_cadence_ground_steps),
+        ),
+    )
+    env._vjump_cadence_clean_crouch_m = torch.where(
+        both_grounded,
+        torch.maximum(env._vjump_cadence_clean_crouch_m, inst_clean_crouch),
+        torch.where(
+            single_grace,
+            env._vjump_cadence_clean_crouch_m,
+            torch.zeros_like(env._vjump_cadence_clean_crouch_m),
+        ),
+    )
+    env._vjump_cadence_single_foot_steps = next_single
+    env._vjump_cadence_in_air = both_in_air & settle_ok
     if cur_step is not None:
         env._vjump_cadence_step = cur_step
 
     env.extras["log"]["Metrics/vjump_ground_time_s"] = torch.mean(
         env._vjump_last_flight_ground_s
+    )
+    env.extras["log"]["Metrics/vjump_clean_crouch_m"] = torch.mean(
+        env._vjump_last_flight_crouch_m
     )
 
 
@@ -8307,30 +8369,56 @@ def _vjump_ready_gate(
     sensor_name: str,
     ready_min_s: float = 0.0,
     ready_full_s: float = 0.0,
+    crouch_full_m: float = 0.0,
+    crouch_floor: float = 0.25,
     use_live_ground: bool = False,
+    asset: Entity | None = None,
+    stand_height: float = 0.115,
 ) -> torch.Tensor:
-    """Linear stance-dwell readiness gate in [0, 1] blocking rapid pogo-bouncing.
+    """Combined two-foot stance-dwell & clean-crouch readiness gate in [0, 1].
 
-    Maps pre-takeoff grounded dwell ``t_ground`` linearly from ``0.0`` at ``ready_min_s``
-    to ``1.0`` at ``ready_full_s`` (capped at ``1.0`` so idling forever earns no extra
-    bonus). When ``ready_full_s <= 0`` (Stage 1), returns ``1.0`` while still logging
-    ``Metrics/vjump_ground_time_s``.
+    - ``time_gate`` maps pre-takeoff BOTH-FEET-GROUNDED dwell linearly from ``0.0`` at
+      ``ready_min_s`` to ``1.0`` at ``ready_full_s`` (blocking rapid stiff pogo and
+      alternating single-foot skips).
+    - ``crouch_gate`` maps pre-takeoff clean upright two-foot crouch depth linearly from
+      ``crouch_floor`` (0.25) at ``0 m`` to ``1.0`` at ``crouch_full_m`` (capped at 1.0 so
+      there is no jackpot explosion and staying crouched earns 0).
     """
-    _vjump_update_cadence_state(env, sensor_name)
-    if ready_full_s <= 0.0:
-        env.extras["log"]["Metrics/vjump_ready_gate"] = torch.tensor(1.0, device=env.device)
-        return torch.ones(env.num_envs, device=env.device)
-
+    _vjump_update_cadence_state(env, sensor_name, asset=asset, stand_height=stand_height)
     step_dt = float(getattr(env, "step_dt", 0.02))
-    if use_live_ground:
-        live_s = env._vjump_cadence_ground_steps.float() * step_dt
-        t_s = torch.where(env._vjump_cadence_in_air, env._vjump_flight_ground_s, live_s)
+
+    if ready_full_s > 0.0:
+        if use_live_ground:
+            live_s = env._vjump_cadence_ground_steps.float() * step_dt
+            t_s = torch.where(env._vjump_cadence_in_air, env._vjump_flight_ground_s, live_s)
+        else:
+            t_s = env._vjump_flight_ground_s
+        denom = max(ready_full_s - ready_min_s, 1e-6)
+        time_gate = torch.clamp((t_s - ready_min_s) / denom, min=0.0, max=1.0)
     else:
-        t_s = env._vjump_flight_ground_s
-    denom = max(ready_full_s - ready_min_s, 1e-6)
-    gate = torch.clamp((t_s - ready_min_s) / denom, min=0.0, max=1.0)
+        time_gate = torch.ones(env.num_envs, device=env.device)
+
+    if crouch_full_m > 0.0:
+        if use_live_ground:
+            c_m = torch.where(
+                env._vjump_cadence_in_air,
+                env._vjump_flight_crouch_m,
+                env._vjump_cadence_clean_crouch_m,
+            )
+        else:
+            c_m = env._vjump_flight_crouch_m
+        crouch_gate = torch.clamp(
+            crouch_floor + (1.0 - crouch_floor) * (c_m / crouch_full_m),
+            min=crouch_floor,
+            max=1.0,
+        )
+    else:
+        crouch_gate = torch.ones(env.num_envs, device=env.device)
+
+    gate = time_gate * crouch_gate
     if not use_live_ground:
-        env.extras["log"]["Metrics/vjump_ready_gate"] = torch.mean(gate)
+        env.extras["log"]["Metrics/vjump_ready_gate"] = torch.mean(time_gate)
+        env.extras["log"]["Metrics/vjump_crouch_gate"] = torch.mean(crouch_gate)
     return gate
 
 
@@ -8368,20 +8456,18 @@ def vertical_jump_yaw_vel_cost(
     return torch.clamp(torch.square(omega_z), max=4.0)
 
 
-def vertical_jump_bilateral_leg_sync_cost(
+def _vjump_leg_sync_err(
     env: ManagerBasedRlEnv,
+    asset: Entity,
     foot_site_names: tuple[str, str] = ("left_foot", "right_foot"),
     foot_z_scale: float = 100.0,
-    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    log_metrics: bool = False,
 ) -> torch.Tensor:
-    """Cost (>= 0, capped at 2.0; pair with negative weight) enforcing simultaneous two-foot motion.
+    """Compute bilateral leg asymmetry ``sum((dq_L + dq_R)^2) + foot_z_scale * (z_L - z_R)^2``.
 
-    Penalizes sagittal left/right joint asymmetry ``(dq_L + dq_R)^2`` across
-    ``(hip_pitch, knee, ankle)`` (Microduck's left and right leg frames use opposite
-    signs, so simultaneous symmetric crouch/kick satisfies ``dq_L + dq_R == 0``) plus
-    left-vs-right foot height mismatch ``foot_z_scale * (z_L - z_R)^2``.
+    Microduck's left and right leg frames use opposite signs, so simultaneous symmetric
+    crouch/extension satisfies ``dq_L + dq_R == 0`` and ``z_L == z_R`` (0.0 error).
     """
-    asset: Entity = env.scene[asset_cfg.name]
     cost = torch.zeros(env.num_envs, device=env.device)
 
     pair_ids = getattr(env, "_vjump_bilateral_jids", None)
@@ -8406,18 +8492,37 @@ def vertical_jump_bilateral_leg_sync_cost(
         dq_r = q[:, right_ids] - q_def[:, right_ids]
         asym = dq_l + dq_r
         cost = cost + torch.sum(torch.square(asym), dim=1)
-        env.extras["log"]["Metrics/vjump_leg_asym_rad"] = torch.mean(torch.norm(asym, dim=1))
+        if log_metrics:
+            env.extras["log"]["Metrics/vjump_leg_asym_rad"] = torch.mean(torch.norm(asym, dim=1))
 
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_foot_site_ids", foot_site_names)
     if site_ids is None and hasattr(asset.data, "site_pos_w") and asset.data.site_pos_w.shape[1] >= 2:
-        # Lightweight mock fallback when site_quat_w is absent but site_pos_w has [left, right].
         site_ids = [0, 1]
     if site_ids is not None and hasattr(asset.data, "site_pos_w"):
         foot_z = torch.nan_to_num(asset.data.site_pos_w[:, site_ids, 2], nan=0.0)
         z_diff = foot_z[:, 0] - foot_z[:, 1]
         cost = cost + foot_z_scale * torch.square(z_diff)
-        env.extras["log"]["Metrics/vjump_foot_z_diff_m"] = torch.mean(torch.abs(z_diff))
+        if log_metrics:
+            env.extras["log"]["Metrics/vjump_foot_z_diff_m"] = torch.mean(torch.abs(z_diff))
 
+    return cost
+
+
+def vertical_jump_bilateral_leg_sync_cost(
+    env: ManagerBasedRlEnv,
+    foot_site_names: tuple[str, str] = ("left_foot", "right_foot"),
+    foot_z_scale: float = 100.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0, capped at 2.0; pair with negative weight) enforcing simultaneous two-foot motion."""
+    asset: Entity = env.scene[asset_cfg.name]
+    cost = _vjump_leg_sync_err(
+        env,
+        asset,
+        foot_site_names=foot_site_names,
+        foot_z_scale=foot_z_scale,
+        log_metrics=True,
+    )
     return torch.clamp(cost, max=2.0)
 
 
@@ -8615,12 +8720,15 @@ def _vjump_posture_gate(
     head_back_std: float = 0.12,
     foot_tilt_std: float = 0.30,
     head_yaw_std: float = 0.0,
+    leg_sync_std: float = 0.0,
 ) -> torch.Tensor:
-    """Multiplicative posture gate preventing head arch/fold, sideways head_yaw, and leg-folding.
+    """Multiplicative posture gate preventing head arch/fold, sideways head_yaw, leg-folding,
+    and alternating single-foot scissoring.
 
-    Returns 1.0 during clean front-facing vertical jumps (including natural crouch-nod
-    to takeoff-upward head pitch swing in ``[-25°, +35°]`` and up to 35° toe-off foot pitch),
-    while collapsing toward 0 on sideways head turning, backward arching, or leg folding.
+    Returns 1.0 during clean front-facing symmetric two-foot vertical jumps (including
+    natural crouch-nod to takeoff-upward head pitch swing in ``[-28°, +42°]`` and up to
+    48° toe-off foot pitch), while collapsing toward 0 on sideways head turning, backward
+    arching, leg folding, or asymmetric scissor-skipping.
     """
     gate = torch.ones(env.num_envs, device=env.device)
     if head_back_std > 0.0:
@@ -8632,6 +8740,9 @@ def _vjump_posture_gate(
     if foot_tilt_std > 0.0:
         foot_err = _vjump_foot_tilt_err(env, asset)
         gate = gate * torch.exp(-foot_err / foot_tilt_std)
+    if leg_sync_std > 0.0:
+        sync_err = _vjump_leg_sync_err(env, asset)
+        gate = gate * torch.exp(-sync_err / leg_sync_std)
     return gate
 
 
@@ -8772,8 +8883,10 @@ def vertical_jump_anchored_air_time(
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
+    leg_sync_std: float = 0.0,
     ready_min_s: float = 0.0,
     ready_full_s: float = 0.0,
+    crouch_full_m: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Simultaneous two-foot flight duration reward (thresholded + superlinear) with posture/velocity/cadence gates.
@@ -8781,7 +8894,7 @@ def vertical_jump_anchored_air_time(
     Only flight time exceeding ``threshold_min`` earns superlinear reward
     ``(excess / ref_air) + quad_scale * (excess / ref_air)^2`` (plus an optional
     Stage-1 discovery ``flat_bonus`` annealed to 0 in Stage 2+), multiplied by
-    observable horizontal-velocity, yaw-rate, and stance-dwell readiness gates.
+    observable horizontal-velocity, yaw-rate, bilateral-sync, and stance-dwell readiness gates.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8803,7 +8916,12 @@ def vertical_jump_anchored_air_time(
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     ready_gate = _vjump_ready_gate(
-        env, sensor_name=sensor_name, ready_min_s=ready_min_s, ready_full_s=ready_full_s
+        env,
+        sensor_name=sensor_name,
+        ready_min_s=ready_min_s,
+        ready_full_s=ready_full_s,
+        crouch_full_m=crouch_full_m,
+        asset=asset,
     )
     posture_gate = _vjump_posture_gate(
         env,
@@ -8811,6 +8929,7 @@ def vertical_jump_anchored_air_time(
         head_back_std=head_back_std,
         foot_tilt_std=foot_tilt_std,
         head_yaw_std=head_yaw_std,
+        leg_sync_std=leg_sync_std,
     )
 
     excess_air = torch.clamp(min_air_time - threshold_min, min=0.0, max=threshold_max)
@@ -8872,15 +8991,17 @@ def vertical_jump_anchored_height(
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
+    leg_sync_std: float = 0.0,
     ready_min_s: float = 0.0,
     ready_full_s: float = 0.0,
+    crouch_full_m: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Airborne trunk height lift above ``stand_height + min_lift`` with superlinear, velocity & cadence gating.
 
     Logs raw ``lift_m`` to ``Metrics/jump_lift_*`` for apples-to-apples run comparison,
-    while rewarding only lift exceeding ``min_lift`` multiplied by posture, XY-vel, yaw-vel
-    & stance-dwell readiness gates.
+    while rewarding only lift exceeding ``min_lift`` multiplied by posture, XY-vel, yaw-vel,
+    bilateral-sync & stance-dwell readiness gates.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8900,7 +9021,13 @@ def vertical_jump_anchored_height(
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     ready_gate = _vjump_ready_gate(
-        env, sensor_name=sensor_name, ready_min_s=ready_min_s, ready_full_s=ready_full_s
+        env,
+        sensor_name=sensor_name,
+        ready_min_s=ready_min_s,
+        ready_full_s=ready_full_s,
+        crouch_full_m=crouch_full_m,
+        asset=asset,
+        stand_height=stand_height,
     )
     posture_gate = _vjump_posture_gate(
         env,
@@ -8908,6 +9035,7 @@ def vertical_jump_anchored_height(
         head_back_std=head_back_std,
         foot_tilt_std=foot_tilt_std,
         head_yaw_std=head_yaw_std,
+        leg_sync_std=leg_sync_std,
     )
 
     lift_m = torch.clamp(com_z - stand_height, min=0.0, max=max_lift)
@@ -8948,8 +9076,10 @@ def vertical_jump_apex_bonus(
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
+    leg_sync_std: float = 0.0,
     ready_min_s: float = 0.0,
     ready_full_s: float = 0.0,
+    crouch_full_m: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """One-shot peak-height bonus paid strictly on clean landing after two-foot flight.
@@ -8987,6 +9117,7 @@ def vertical_jump_apex_bonus(
         head_back_std=head_back_std,
         foot_tilt_std=foot_tilt_std,
         head_yaw_std=head_yaw_std,
+        leg_sync_std=leg_sync_std,
     )
     step_gate = upright_gate * anchor_gate * vel_gate * yaw_vel_gate * posture_gate
 
@@ -9025,7 +9156,13 @@ def vertical_jump_apex_bonus(
         else torch.ones_like(peak_score)
     )
     ready_gate = _vjump_ready_gate(
-        env, sensor_name=sensor_name, ready_min_s=ready_min_s, ready_full_s=ready_full_s
+        env,
+        sensor_name=sensor_name,
+        ready_min_s=ready_min_s,
+        ready_full_s=ready_full_s,
+        crouch_full_m=crouch_full_m,
+        asset=asset,
+        stand_height=stand_height,
     )
     bonus = landed.float() * peak_score * spring_mult * comb_gate * ready_gate
 
@@ -9161,15 +9298,17 @@ def vertical_jump_feet_clearance(
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
+    leg_sync_std: float = 0.0,
     ready_min_s: float = 0.0,
     ready_full_s: float = 0.0,
+    crouch_full_m: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Virtual jump-rope clearance: thresholded superlinear minimum clearance across BOTH feet.
 
     Measures ``min(z_left_foot, z_right_foot) - terrain_z`` strictly when BOTH feet are
     airborne AND the trunk stays above ``min_com_z``. Logs raw ``min_foot_z`` to
-    ``Metrics/vjump_foot_clearance_*`` while gating by posture, XY-vel & yaw-vel.
+    ``Metrics/vjump_foot_clearance_*`` while gating by posture, XY-vel, yaw-vel & leg-sync.
     """
     from mjlab.sensor import ContactSensor
 
@@ -9197,7 +9336,12 @@ def vertical_jump_feet_clearance(
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
     ready_gate = _vjump_ready_gate(
-        env, sensor_name=sensor_name, ready_min_s=ready_min_s, ready_full_s=ready_full_s
+        env,
+        sensor_name=sensor_name,
+        ready_min_s=ready_min_s,
+        ready_full_s=ready_full_s,
+        crouch_full_m=crouch_full_m,
+        asset=asset,
     )
     posture_gate = _vjump_posture_gate(
         env,
@@ -9205,6 +9349,7 @@ def vertical_jump_feet_clearance(
         head_back_std=head_back_std,
         foot_tilt_std=foot_tilt_std,
         head_yaw_std=head_yaw_std,
+        leg_sync_std=leg_sync_std,
     )
     settle_gate = (env.episode_length_buf > 10).float()
 
@@ -9238,8 +9383,10 @@ def vertical_jump_takeoff_velocity(
     yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
+    leg_sync_std: float = 0.0,
     ready_min_s: float = 0.0,
     ready_full_s: float = 0.0,
+    crouch_full_m: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Observable upward takeoff velocity bootstrap strictly above ``min_height``."""
@@ -9258,15 +9405,18 @@ def vertical_jump_takeoff_velocity(
         sensor_name=sensor_name,
         ready_min_s=ready_min_s,
         ready_full_s=ready_full_s,
+        crouch_full_m=crouch_full_m,
         use_live_ground=True,
+        asset=asset,
     )
-    # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head window & yaw.
+    # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head & leg sync.
     posture_gate = _vjump_posture_gate(
         env,
         asset,
         head_back_std=head_back_std,
         foot_tilt_std=0.0,
         head_yaw_std=head_yaw_std,
+        leg_sync_std=leg_sync_std,
     )
 
     in_band = ((com_z > min_height) & (com_z < max_height)).float()
