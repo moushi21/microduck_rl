@@ -42,12 +42,13 @@ Physics-grounded design (measured from ``robot_walk.xml`` + BAM M6 XL330):
   - **Strict two-foot anti-pogo & clean-crouch readiness gating**:
     - Both-feet-grounded stance-dwell gate (``max(air_L, air_R) == 0``; 1-step 20 ms liftoff
       stagger grace; >= 40 ms single-foot skipping wipes ground time & crouch credit to 0)
-      ramps smoothly by +0.04 s per stage across 5 stages (OFF -> 0.16 -> 0.20 -> 0.24 -> 0.28 s),
-      eliminating 0.09–0.12 s stiff pogo and alternating single-foot skipping while keeping
-      80–90% boundary retention (zero Stage-5 reward cliff).
+      ramps smoothly to Microduck's measured clean two-foot squat duration (OFF -> 0.10 ->
+      0.12 -> 0.14 -> 0.16 s, min_s 0 -> 0.06 s), blocking 0.06 s stiff micro-pogo and
+      alternating single-foot skips without starving height rewards at Stage 4-5.
     - Bounded clean-crouch gate ``clip(0.25 + 0.75 * d_crouch / d_full, 0.25, 1.0)`` (OFF -> 8
-      -> 14 -> 18 mm, credited ONLY while both feet are grounded, upright, bilaterally synced,
-      and head inside ``[-28°, +42°]``) prevents stiff 2 mm hops without any jackpot explosion.
+      -> 14 -> 18 -> 22 mm, credited ONLY while both feet are grounded, upright, bilaterally
+      synced, and head inside ``[-28°, +42°]``) enforces a crisp visible two-foot squat
+      without any jackpot explosion.
     - Multiplicative bilateral leg-sync gate (``leg_sync_std: 1.50 -> 0.80 -> 0.45 -> 0.30``)
       crushes midair scissor-kicking (>95%) while passing clean two-foot jumps at >98%.
     - Dense superlinear ``jump_height`` (16 -> 26 -> 38 -> 54 -> 75, ``quad_scale=2.0``,
@@ -71,10 +72,10 @@ Physics-grounded design (measured from ``robot_walk.xml`` + BAM M6 XL330):
       ``Train/mean_reward`` deeply positive across all 5 stages (eliminating Stage-5 suicide).
   - **5-stage cliff-free curriculum (0 -> 12000 iter, zero reward cliffs)**:
       Stage 1 (0–1000):    Upright two-foot vertical takeoff discovery (wide gates ON)
-      Stage 2 (1000–2200): Front-facing posture + 0.16 s both-feet dwell + 8 mm clean crouch
-      Stage 3 (2200–3800): In-place lock + 0.20 s dwell + 14 mm crouch + 0.45 leg-sync gate
-      Stage 4 (3800–5500): Tighter lock + ±5 mm CoM DR + 0.24 s dwell + 18 mm crouch + 0.30 sync
-      Stage 5 (5500–12000): Final in-place lock (0.18 m/s) + 0.28 s dwell + max upright height
+      Stage 2 (1000–2200): Front-facing posture + 0.10 s both-feet dwell + 8 mm clean crouch
+      Stage 3 (2200–3800): In-place lock + 0.12 s dwell + 14 mm crouch + 0.45 leg-sync gate
+      Stage 4 (3800–5500): Tighter lock + ±5 mm CoM DR + 0.14 s dwell + 18 mm crouch + 0.30 sync
+      Stage 5 (5500–12000): Final in-place lock (0.18 m/s) + 0.16 s dwell + 22 mm crouch + max height
 """
 
 import math
@@ -84,10 +85,10 @@ NUM_STEPS_PER_ENV = 24
 STAND_Z = 0.115  # Empirically measured Microduck standing trunk height on flat ground (m)
 
 # Five-stage discover-first curriculum iteration boundaries (env steps = iter * 24).
-STAGE_2_ITER = 1000  # Posture refinement + gentle 0.16 s both-feet dwell + 8 mm clean crouch
-STAGE_3_ITER = 2200  # Observable in-place lock + 0.20 s dwell + 14 mm crouch + landing cushion
-STAGE_4_ITER = 3800  # Tighter horizontal lock + full ±5 mm CoM DR + 0.24 s dwell + 18 mm crouch
-STAGE_5_ITER = 5500  # Final in-place lock + 0.28 s both-feet dwell + peak upright height (6,500 iters)
+STAGE_2_ITER = 1000  # Posture refinement + 0.10 s both-feet dwell + 8 mm clean crouch
+STAGE_3_ITER = 2200  # Observable in-place lock + 0.12 s dwell + 14 mm crouch + landing cushion
+STAGE_4_ITER = 3800  # Tighter horizontal lock + full ±5 mm CoM DR + 0.14 s dwell + 18 mm crouch
+STAGE_5_ITER = 5500  # Final in-place lock + 0.16 s both-feet dwell + 22 mm crouch + peak height (6,500 iters)
 
 # Head/neck posture toggle:
 #   True (default) -> allow natural inertial forward head nod / landing shock absorption
@@ -1215,9 +1216,10 @@ def make_microduck_vertical_jump_env_cfg(
         },
     )
 
-    # Linear BOTH-FEET-GROUNDED stance-dwell gate (+0.04 s per stage -> 80-90% boundary
-    # retention, strictly 0.0 on 0.09-0.12 s stiff pogo and alternating single-foot skips)
-    # paired with bounded clean-crouch gate (0 -> 8 -> 14 -> 18 mm, capped at 1.0).
+    # Linear BOTH-FEET-GROUNDED stance-dwell gate matched to Microduck's measured
+    # two-foot squat contact time (0.13-0.16 s -> 85-100% pass-through without choking
+    # height, while blocking 0.06 s micro-pogo & >= 40 ms single-foot skips), paired with
+    # bounded clean-crouch gate (0 -> 8 -> 14 -> 18 -> 22 mm, capped at 1.0).
     cfg.curriculum["ready_gate_min_s"] = CurriculumTermCfg(
         func=microduck_mdp.vertical_jump_multi_param_curriculum,
         params={
@@ -1225,10 +1227,9 @@ def make_microduck_vertical_jump_env_cfg(
             "param_name": "ready_min_s",
             "stages": [
                 {"step": 0,  "value": 0.00},
-                {"step": s2, "value": 0.04},
-                {"step": s3, "value": 0.08},
-                {"step": s4, "value": 0.10},
-                {"step": s5, "value": 0.12},
+                {"step": s2, "value": 0.03},
+                {"step": s3, "value": 0.05},
+                {"step": s4, "value": 0.06},
             ],
         },
     )
@@ -1239,10 +1240,10 @@ def make_microduck_vertical_jump_env_cfg(
             "param_name": "ready_full_s",
             "stages": [
                 {"step": 0,  "value": 0.00},
-                {"step": s2, "value": 0.16},
-                {"step": s3, "value": 0.20},
-                {"step": s4, "value": 0.24},
-                {"step": s5, "value": 0.28},
+                {"step": s2, "value": 0.10},
+                {"step": s3, "value": 0.12},
+                {"step": s4, "value": 0.14},
+                {"step": s5, "value": 0.16},
             ],
         },
     )
@@ -1256,6 +1257,7 @@ def make_microduck_vertical_jump_env_cfg(
                 {"step": s2, "value": 0.008},
                 {"step": s3, "value": 0.014},
                 {"step": s4, "value": 0.018},
+                {"step": s5, "value": 0.022},
             ],
         },
     )
@@ -1388,9 +1390,9 @@ def make_microduck_vertical_jump_env_cfg(
             cfg.rewards[_name].params["head_back_std"] = 0.35
             cfg.rewards[_name].params["head_yaw_std"] = 0.12
             cfg.rewards[_name].params["leg_sync_std"] = 0.30
-            cfg.rewards[_name].params["ready_min_s"] = 0.12
-            cfg.rewards[_name].params["ready_full_s"] = 0.28
-            cfg.rewards[_name].params["crouch_full_m"] = 0.018
+            cfg.rewards[_name].params["ready_min_s"] = 0.06
+            cfg.rewards[_name].params["ready_full_s"] = 0.16
+            cfg.rewards[_name].params["crouch_full_m"] = 0.022
         for _name in _aerial_terms:
             cfg.rewards[_name].params["foot_tilt_std"] = 0.40
         for _cur_name in (

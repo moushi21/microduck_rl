@@ -252,23 +252,22 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.015},
     ]
 
-    # Anti-pogo both-feet-grounded dwell gate (+0.04 s per stage -> 0.28 s) & bounded
-    # clean-crouch gate (0 -> 8 -> 14 -> 18 mm) & multiplicative leg_sync_std gate
+    # Anti-pogo both-feet-grounded dwell gate (0 -> 0.10 -> 0.12 -> 0.14 -> 0.16 s,
+    # min_s 0 -> 0.06 s) & bounded clean-crouch gate (0 -> 8 -> 14 -> 18 -> 22 mm)
     rmin_stages = c["ready_gate_min_s"].params["stages"]
     assert rmin_stages == [
         {"step": 0, "value": 0.00},
-        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.04},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.08},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.10},
-        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.12},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.03},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.05},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.06},
     ]
     rfull_stages = c["ready_gate_full_s"].params["stages"]
     assert rfull_stages == [
         {"step": 0, "value": 0.00},
-        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.16},
-        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.20},
-        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.24},
-        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.28},
+        {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.10},
+        {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.12},
+        {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.14},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.16},
     ]
     cfull_stages = c["crouch_gate_full_m"].params["stages"]
     assert cfull_stages == [
@@ -276,6 +275,7 @@ def test_vertical_jump_five_stage_curriculum_alignment():
         {"step": STAGE_2_ITER * NUM_STEPS_PER_ENV, "value": 0.008},
         {"step": STAGE_3_ITER * NUM_STEPS_PER_ENV, "value": 0.014},
         {"step": STAGE_4_ITER * NUM_STEPS_PER_ENV, "value": 0.018},
+        {"step": STAGE_5_ITER * NUM_STEPS_PER_ENV, "value": 0.022},
     ]
     ls_stages = c["posture_leg_sync_std"].params["stages"]
     assert ls_stages == [
@@ -412,11 +412,11 @@ def test_vertical_jump_five_stage_curriculum_alignment():
     assert play_cfg.rewards["air_time"].params["head_yaw_std"] == 0.12
     assert play_cfg.rewards["air_time"].params["foot_tilt_std"] == 0.40
     assert play_cfg.rewards["air_time"].params["leg_sync_std"] == 0.30
-    assert play_cfg.rewards["air_time"].params["ready_min_s"] == 0.12
-    assert play_cfg.rewards["air_time"].params["ready_full_s"] == 0.28
-    assert play_cfg.rewards["air_time"].params["crouch_full_m"] == 0.018
-    assert play_cfg.rewards["jump_height"].params["ready_full_s"] == 0.28
-    assert play_cfg.rewards["jump_apex_bonus"].params["crouch_full_m"] == 0.018
+    assert play_cfg.rewards["air_time"].params["ready_min_s"] == 0.06
+    assert play_cfg.rewards["air_time"].params["ready_full_s"] == 0.16
+    assert play_cfg.rewards["air_time"].params["crouch_full_m"] == 0.022
+    assert play_cfg.rewards["jump_height"].params["ready_full_s"] == 0.16
+    assert play_cfg.rewards["jump_apex_bonus"].params["crouch_full_m"] == 0.022
     assert play_cfg.rewards["base_lin_vel_z"].params["leg_sync_std"] == 0.30
     assert play_cfg.events["reset_base"].params["pose_range"]["x"] == (0.0, 0.0)
     assert play_cfg.events["reset_base"].params["pose_range"]["y"] == (0.0, 0.0)
