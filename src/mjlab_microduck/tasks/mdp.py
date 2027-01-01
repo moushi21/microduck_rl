@@ -8122,6 +8122,11 @@ def record_vertical_jump_anchor(
         env._vjump_ground_steps[env_ids] = 0
         env._vjump_flight_spring[env_ids] = 0.0
         env._vjump_last_crouch_depth[env_ids] = 0.0
+    if hasattr(env, "_vjump_cadence_in_air") and env._vjump_cadence_in_air.shape[0] == env.num_envs:
+        env._vjump_cadence_in_air[env_ids] = False
+        env._vjump_cadence_ground_steps[env_ids] = 0
+        env._vjump_flight_ground_s[env_ids] = 0.0
+        env._vjump_last_flight_ground_s[env_ids] = 0.0
 
 
 def _get_vjump_anchor(
@@ -8231,6 +8236,102 @@ def _vjump_vel_gate(
     v_xy = _vjump_get_vel_xy_ema(env, asset, tau_s=vel_ema_tau)
     v_sq = torch.sum(torch.square(v_xy), dim=1)
     return torch.exp(-v_sq / (vel_std * vel_std))
+
+
+def _vjump_update_cadence_state(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+) -> None:
+    """Update once-per-step stance-dwell tracker shared across all vertical-jump rewards.
+
+    Tracks consecutive grounded steps (``~both_in_air``) before takeoff and snapshots
+    ``flight_ground_s = ground_steps * step_dt`` on the takeoff transition so every
+    aerial reward (and landing apex bonus) sees the exact same pre-takeoff stance time
+    regardless of RewardManager evaluation order.
+    """
+    from mjlab.sensor import ContactSensor
+
+    if (
+        not hasattr(env, "_vjump_cadence_in_air")
+        or env._vjump_cadence_in_air.shape[0] != env.num_envs
+    ):
+        env._vjump_cadence_in_air = torch.zeros(
+            env.num_envs, dtype=torch.bool, device=env.device
+        )
+        env._vjump_cadence_ground_steps = torch.zeros(
+            env.num_envs, dtype=torch.long, device=env.device
+        )
+        env._vjump_flight_ground_s = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_last_flight_ground_s = torch.zeros(env.num_envs, device=env.device)
+        env._vjump_cadence_step = -1
+
+    cur_step = int(env.common_step_counter) if hasattr(env, "common_step_counter") else None
+    if cur_step is not None and env._vjump_cadence_step == cur_step:
+        return
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    current_air_time = sensor.data.current_air_time
+    if current_air_time is None:
+        return
+    in_air = torch.min(current_air_time, dim=1).values > 0.0
+    settle_ok = env.episode_length_buf > 12
+    took_off = (~env._vjump_cadence_in_air) & in_air & settle_ok
+
+    step_dt = float(getattr(env, "step_dt", 0.02))
+    ground_s = env._vjump_cadence_ground_steps.float() * step_dt
+    env._vjump_flight_ground_s = torch.where(
+        took_off, ground_s, env._vjump_flight_ground_s
+    )
+    if torch.any(took_off):
+        env._vjump_last_flight_ground_s = torch.where(
+            took_off, ground_s, env._vjump_last_flight_ground_s
+        )
+
+    grounded = ~in_air
+    env._vjump_cadence_ground_steps = torch.where(
+        grounded,
+        env._vjump_cadence_ground_steps + 1,
+        torch.zeros_like(env._vjump_cadence_ground_steps),
+    )
+    env._vjump_cadence_in_air = in_air & settle_ok
+    if cur_step is not None:
+        env._vjump_cadence_step = cur_step
+
+    env.extras["log"]["Metrics/vjump_ground_time_s"] = torch.mean(
+        env._vjump_last_flight_ground_s
+    )
+
+
+def _vjump_ready_gate(
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    ready_min_s: float = 0.0,
+    ready_full_s: float = 0.0,
+    use_live_ground: bool = False,
+) -> torch.Tensor:
+    """Linear stance-dwell readiness gate in [0, 1] blocking rapid pogo-bouncing.
+
+    Maps pre-takeoff grounded dwell ``t_ground`` linearly from ``0.0`` at ``ready_min_s``
+    to ``1.0`` at ``ready_full_s`` (capped at ``1.0`` so idling forever earns no extra
+    bonus). When ``ready_full_s <= 0`` (Stage 1), returns ``1.0`` while still logging
+    ``Metrics/vjump_ground_time_s``.
+    """
+    _vjump_update_cadence_state(env, sensor_name)
+    if ready_full_s <= 0.0:
+        env.extras["log"]["Metrics/vjump_ready_gate"] = torch.tensor(1.0, device=env.device)
+        return torch.ones(env.num_envs, device=env.device)
+
+    step_dt = float(getattr(env, "step_dt", 0.02))
+    if use_live_ground:
+        live_s = env._vjump_cadence_ground_steps.float() * step_dt
+        t_s = torch.where(env._vjump_cadence_in_air, env._vjump_flight_ground_s, live_s)
+    else:
+        t_s = env._vjump_flight_ground_s
+    denom = max(ready_full_s - ready_min_s, 1e-6)
+    gate = torch.clamp((t_s - ready_min_s) / denom, min=0.0, max=1.0)
+    if not use_live_ground:
+        env.extras["log"]["Metrics/vjump_ready_gate"] = torch.mean(gate)
+    return gate
 
 
 def _vjump_yaw_vel_gate(
@@ -8420,17 +8521,17 @@ def _vjump_head_back_tilt(
     asset: Entity,
     head_site_name: str = "head_imu",
     max_back_deg: float = 28.0,
-    max_fwd_deg: float = 35.0,
-    max_neck_rad: float = 0.55,
+    max_fwd_deg: float = 42.0,
+    max_neck_rad: float = 0.65,
 ) -> torch.Tensor:
-    """Compute signed head-pitch excursion outside Microduck's clean window ``[-28°, +35°]``.
+    """Compute signed head-pitch excursion outside Microduck's clean window ``[-28°, +42°]``.
 
     Allows natural upward takeoff head stretch & light CoM balance (``-28°``) and
-    forward landing shock-absorption nod (``+35°``) at strictly ``0.0`` cost, while
-    blocking Run 16 Frame-6 skyward head-throwing (``-60°..-80°``) and face-to-feet
+    deep countermovement crouch / landing shock-absorption nod (``+42°``) at strictly
+    ``0.0`` cost, while blocking skyward head-throwing (``-60°..-80°``) and face-to-feet
     pike folding (``+130°``). Also checks yaw-invariant total tilt ``acos(R[2,0])``
-    above ``35°`` so sideways ``head_yaw`` cannot hide pitch tilt inside roll, and
-    caps ``|dq_neck_pitch| <= 0.55 rad`` (~31.5°).
+    above ``42°`` so sideways ``head_yaw`` cannot hide pitch tilt inside roll, and
+    caps ``|dq_neck_pitch| <= 0.65 rad`` (~37°).
     """
     head_info = _vjump_head_pitch_rad(env, asset, head_site_name=head_site_name)
     if head_info is None:
@@ -8490,13 +8591,13 @@ def _vjump_foot_tilt_err(
     env: ManagerBasedRlEnv,
     asset: Entity,
     foot_site_names: tuple[str, str] = ("left_foot", "right_foot"),
-    deadzone: float = 0.18,
+    deadzone: float = 0.33,
 ) -> torch.Tensor:
-    """Compute summed sole tilt error above a ~35° deadzone (cos 35° ≈ 0.82 -> 1-cos ≈ 0.18).
+    """Compute summed sole tilt error above a ~48° deadzone (cos 48° ≈ 0.67 -> 1-cos ≈ 0.33).
 
-    Natural toe-off plantarflexion (0–35°) scores strictly 0.0 so feet are never
-    glued to the floor, while extreme backward leg-folding (45–90°, soles vertical)
-    triggers strong penalty and crushes aerial jump rewards.
+    Full explosive forefoot toe-off plantarflexion (0–48°) scores strictly 0.0 so
+    strong vertical push-off is never choked, while extreme backward leg-folding
+    (60–90°, soles vertical) triggers strong penalty and crushes aerial jump rewards.
     """
     site_ids = _vjump_resolve_site_ids(env, asset, "_vjump_foot_site_ids", foot_site_names)
     if site_ids is None:
@@ -8671,14 +8772,16 @@ def vertical_jump_anchored_air_time(
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
+    ready_min_s: float = 0.0,
+    ready_full_s: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Simultaneous two-foot flight duration reward (thresholded + superlinear) with posture/velocity gates.
+    """Simultaneous two-foot flight duration reward (thresholded + superlinear) with posture/velocity/cadence gates.
 
     Only flight time exceeding ``threshold_min`` earns superlinear reward
     ``(excess / ref_air) + quad_scale * (excess / ref_air)^2`` (plus an optional
     Stage-1 discovery ``flat_bonus`` annealed to 0 in Stage 2+), multiplied by
-    observable horizontal-velocity and yaw-rate gates.
+    observable horizontal-velocity, yaw-rate, and stance-dwell readiness gates.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8699,6 +8802,9 @@ def vertical_jump_anchored_air_time(
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
+    ready_gate = _vjump_ready_gate(
+        env, sensor_name=sensor_name, ready_min_s=ready_min_s, ready_full_s=ready_full_s
+    )
     posture_gate = _vjump_posture_gate(
         env,
         asset,
@@ -8719,6 +8825,7 @@ def vertical_jump_anchored_air_time(
         * anchor_gate
         * vel_gate
         * yaw_vel_gate
+        * ready_gate
         * posture_gate
         * settle_gate
     )
@@ -8765,12 +8872,15 @@ def vertical_jump_anchored_height(
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
+    ready_min_s: float = 0.0,
+    ready_full_s: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Airborne trunk height lift above ``stand_height + min_lift`` with superlinear & velocity gating.
+    """Airborne trunk height lift above ``stand_height + min_lift`` with superlinear, velocity & cadence gating.
 
     Logs raw ``lift_m`` to ``Metrics/jump_lift_*`` for apples-to-apples run comparison,
-    while rewarding only lift exceeding ``min_lift`` multiplied by posture, XY-vel & yaw-vel gates.
+    while rewarding only lift exceeding ``min_lift`` multiplied by posture, XY-vel, yaw-vel
+    & stance-dwell readiness gates.
     """
     from mjlab.sensor import ContactSensor
 
@@ -8789,6 +8899,9 @@ def vertical_jump_anchored_height(
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
+    ready_gate = _vjump_ready_gate(
+        env, sensor_name=sensor_name, ready_min_s=ready_min_s, ready_full_s=ready_full_s
+    )
     posture_gate = _vjump_posture_gate(
         env,
         asset,
@@ -8813,6 +8926,7 @@ def vertical_jump_anchored_height(
         * anchor_gate
         * vel_gate
         * yaw_vel_gate
+        * ready_gate
         * posture_gate
         * settle_gate
     )
@@ -8834,6 +8948,8 @@ def vertical_jump_apex_bonus(
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
+    ready_min_s: float = 0.0,
+    ready_full_s: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """One-shot peak-height bonus paid strictly on clean landing after two-foot flight.
@@ -8908,7 +9024,10 @@ def vertical_jump_apex_bonus(
         if spring_boost > 0.0
         else torch.ones_like(peak_score)
     )
-    bonus = landed.float() * peak_score * spring_mult * comb_gate
+    ready_gate = _vjump_ready_gate(
+        env, sensor_name=sensor_name, ready_min_s=ready_min_s, ready_full_s=ready_full_s
+    )
+    bonus = landed.float() * peak_score * spring_mult * comb_gate * ready_gate
 
     if torch.any(landed):
         env._vjump_last_peak_lift = torch.where(
@@ -9042,6 +9161,8 @@ def vertical_jump_feet_clearance(
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
     foot_tilt_std: float = 0.25,
+    ready_min_s: float = 0.0,
+    ready_full_s: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Virtual jump-rope clearance: thresholded superlinear minimum clearance across BOTH feet.
@@ -9075,6 +9196,9 @@ def vertical_jump_feet_clearance(
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
+    ready_gate = _vjump_ready_gate(
+        env, sensor_name=sensor_name, ready_min_s=ready_min_s, ready_full_s=ready_full_s
+    )
     posture_gate = _vjump_posture_gate(
         env,
         asset,
@@ -9096,6 +9220,7 @@ def vertical_jump_feet_clearance(
         * anchor_gate
         * vel_gate
         * yaw_vel_gate
+        * ready_gate
         * posture_gate
         * settle_gate
     )
@@ -9103,6 +9228,7 @@ def vertical_jump_feet_clearance(
 
 def vertical_jump_takeoff_velocity(
     env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
     min_height: float = 0.112,
     max_height: float = 0.22,
     max_vz: float = 1.5,
@@ -9112,6 +9238,8 @@ def vertical_jump_takeoff_velocity(
     yaw_vel_std: float = 0.0,
     head_back_std: float = 0.15,
     head_yaw_std: float = 0.0,
+    ready_min_s: float = 0.0,
+    ready_full_s: float = 0.0,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Observable upward takeoff velocity bootstrap strictly above ``min_height``."""
@@ -9125,6 +9253,13 @@ def vertical_jump_takeoff_velocity(
     anchor_gate = _vjump_anchor_gate(env, asset, xy_std=xy_std, yaw_std=yaw_std)
     vel_gate = _vjump_vel_gate(env, asset, vel_std=vel_std)
     yaw_vel_gate = _vjump_yaw_vel_gate(env, asset, yaw_vel_std=yaw_vel_std)
+    ready_gate = _vjump_ready_gate(
+        env,
+        sensor_name=sensor_name,
+        ready_min_s=ready_min_s,
+        ready_full_s=ready_full_s,
+        use_live_ground=True,
+    )
     # Do not penalize toe-off ankle plantarflexion during takeoff push; gate head window & yaw.
     posture_gate = _vjump_posture_gate(
         env,
@@ -9143,6 +9278,7 @@ def vertical_jump_takeoff_velocity(
         * anchor_gate
         * vel_gate
         * yaw_vel_gate
+        * ready_gate
         * posture_gate
         * settle_gate
     )
