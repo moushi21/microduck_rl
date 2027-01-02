@@ -8310,7 +8310,8 @@ def _vjump_update_cadence_state(
             took_off, env._vjump_cadence_clean_crouch_m, env._vjump_last_flight_crouch_m
         )
 
-    # Measure clean upright symmetric two-foot crouch depth (unexploitable by head-arch/skip).
+    # Measure clean upright flat-soled symmetric two-foot crouch depth (unexploitable by
+    # tiptoe-kneading, head-arch, leaning, or single-foot skipping).
     if asset is None:
         asset = env.scene["robot"]
     com_z = torch.nan_to_num(
@@ -8323,7 +8324,10 @@ def _vjump_update_cadence_state(
     sync_ok = sync_err < 0.35
     head_err = _vjump_head_back_tilt(env, asset)
     head_ok = head_err < 0.10
-    clean_crouch_ok = both_grounded & upright_ok & sync_ok & head_ok
+    # Require BOTH soles flat on the ground (<= 15 deg; cos 15° ≈ 0.966 -> 1-cos ≈ 0.035)
+    # so the robot cannot fake a crouch on 45° tiptoes and waste its ankle push-off stroke.
+    flat_soles_ok = _vjump_foot_tilt_err(env, asset, deadzone=0.035) < 0.01
+    clean_crouch_ok = both_grounded & upright_ok & sync_ok & head_ok & flat_soles_ok
     inst_clean_crouch = torch.where(clean_crouch_ok, crouch_m, torch.zeros_like(crouch_m))
 
     next_single = torch.where(
@@ -8750,7 +8754,7 @@ def vertical_jump_head_backtilt_cost(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0, capped at 3.0; pair with negative weight) for head pitch outside [-8°, +18°]."""
+    """Cost (>= 0, capped at 3.0; pair with negative weight) for head pitch outside [-28°, +42°]."""
     asset: Entity = env.scene[asset_cfg.name]
     head_back_tilt = _vjump_head_back_tilt(env, asset)
     env.extras["log"]["Metrics/vjump_head_backtilt"] = torch.mean(head_back_tilt)
@@ -8759,11 +8763,36 @@ def vertical_jump_head_backtilt_cost(
 
 def vertical_jump_foot_tilt_cost(
     env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    ground_deadzone: float = 0.035,
+    air_deadzone: float = 0.33,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Cost (>= 0; pair with negative weight) keeping both soles roughly parallel to the ground."""
+    """Phase-aware sole-tilt cost (>= 0; pair with negative weight).
+
+    - While BOTH feet are grounded and NOT rising fast (``vz <= 0.05`` — landing & crouch):
+      uses ``ground_deadzone = 0.035`` (~15°) so both heels stay planted flat on the floor
+      and the ankle loads full dorsiflexion together with knee and hip flexion.
+    - While pushing off upward (``vz > 0.05``) or airborne:
+      uses ``air_deadzone = 0.33`` (~48°) so explosive forefoot toe-off snap is 100% free
+      while 60–90° backward shin-folding stays strongly penalized.
+    """
     asset: Entity = env.scene[asset_cfg.name]
-    foot_err = _vjump_foot_tilt_err(env, asset)
+    err_air = _vjump_foot_tilt_err(env, asset, deadzone=air_deadzone)
+    err_ground = _vjump_foot_tilt_err(env, asset, deadzone=ground_deadzone)
+
+    use_ground = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    try:
+        sensor = env.scene[sensor_name]
+        air_t = sensor.data.current_air_time
+        if air_t is not None:
+            both_grounded = torch.max(air_t, dim=1).values == 0.0
+            vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+            use_ground = both_grounded & (vz <= 0.05)
+    except (KeyError, AttributeError):
+        pass
+
+    foot_err = torch.where(use_ground, err_ground, err_air)
     env.extras["log"]["Metrics/vjump_foot_tilt"] = torch.mean(foot_err)
     return foot_err
 
@@ -9459,6 +9488,74 @@ def vertical_jump_landing_impact_cost(
 
     excess = torch.clamp(total_force_mag - force_threshold, min=0.0, max=80.0)
     return torch.square(excess / 10.0) * descending * settle_gate
+
+
+def vertical_jump_landing_relax_cost(
+    env: ManagerBasedRlEnv,
+    sensor_name: str = "feet_ground_contact",
+    max_vz: float = -0.02,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Cost (>= 0, capped at 4.0; pair with negative weight) encouraging compliant landing unweighting.
+
+    Active STRICTLY while both feet are grounded AND the trunk is descending (``vz < max_vz``):
+    penalizes stiff PD resistance ``mean((a_leg - dq_leg)^2)`` across the 6 sagittal leg servos
+    (``left/right hip_pitch, knee, ankle``) so the robot yields softly into a flat-soled crouch
+    ("抜重") instead of braking rigidly against gravity. Switches strictly to ``0.0`` the instant
+    upward extension begins (``vz >= max_vz``) so explosive takeoff ("ターン!") is completely unbraked.
+    """
+    from mjlab.sensor import ContactSensor
+
+    if not hasattr(env, "action_manager") or env.action_manager.action is None:
+        return torch.zeros(env.num_envs, device=env.device)
+
+    asset: Entity = env.scene[asset_cfg.name]
+    idx_pair = getattr(env, "_vjump_relax_leg_idx", None)
+    if idx_pair is None:
+        q_ids: list[int] = []
+        a_ids: list[int] = []
+        if hasattr(asset, "find_joints") and hasattr(asset, "joint_names"):
+            servo_names = [n for n in asset.joint_names if not n.startswith("passive_")]
+            for jname in (
+                "left_hip_pitch",
+                "left_knee",
+                "left_ankle",
+                "right_hip_pitch",
+                "right_knee",
+                "right_ankle",
+            ):
+                found, _ = asset.find_joints(rf"^{jname}$")
+                if found and jname in servo_names:
+                    q_ids.append(int(found[0]))
+                    a_ids.append(servo_names.index(jname))
+        idx_pair = (q_ids, a_ids)
+        setattr(env, "_vjump_relax_leg_idx", idx_pair)
+
+    q_ids, a_ids = idx_pair
+    if (
+        not q_ids
+        or not hasattr(asset.data, "joint_pos")
+        or not hasattr(asset.data, "default_joint_pos")
+    ):
+        return torch.zeros(env.num_envs, device=env.device)
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    air_t = sensor.data.current_air_time
+    if air_t is None:
+        return torch.zeros(env.num_envs, device=env.device)
+
+    both_grounded = torch.max(air_t, dim=1).values == 0.0
+    vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+    descending_on_floor = both_grounded & (vz < max_vz) & (env.episode_length_buf > 10)
+
+    q = torch.nan_to_num(asset.data.joint_pos[:, q_ids], nan=0.0)
+    q_def = torch.nan_to_num(asset.data.default_joint_pos[:, q_ids], nan=0.0)
+    dq = q - q_def
+    act = torch.nan_to_num(env.action_manager.action[:, a_ids], nan=0.0)
+    effort = torch.clamp(torch.mean(torch.square(act - dq), dim=1), max=4.0)
+    out = effort * descending_on_floor.float()
+    env.extras["log"]["Metrics/vjump_landing_relax_effort"] = torch.mean(out)
+    return out
 
 
 def vertical_jump_multi_param_curriculum(
